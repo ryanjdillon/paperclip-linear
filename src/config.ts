@@ -34,9 +34,9 @@ export const configSchema = {
   required: ["linearOrganizationId", "webhookSecret", "linearClientId", "linearClientSecret"],
   properties: {
     linearOrganizationId: { type: "string", title: "Linear workspace id" },
-    webhookSecret: { type: "object", title: "Linear webhook signing secret", format: "secret-ref" },
+    webhookSecret: { type: "string", title: "Linear webhook signing secret", format: "secret-ref" },
     linearClientId: { type: "string", title: "Linear OAuth app client id" },
-    linearClientSecret: { type: "object", title: "Linear OAuth app client secret", format: "secret-ref" },
+    linearClientSecret: { type: "string", title: "Linear OAuth app client secret", format: "secret-ref" },
     mode: { type: "string", enum: ["observe", "act"], default: "observe", title: "Mode" },
     states: {
       type: "object",
