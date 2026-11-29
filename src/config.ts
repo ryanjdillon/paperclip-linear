@@ -28,15 +28,31 @@ export interface LinearConfig {
   paperclipUrl?: string;
 }
 
+/**
+ * A Paperclip secret id. The server validates a secret-ref field against the
+ * binding's secret id, so this pattern refuses a plaintext secret in the field.
+ */
+const secretIdPattern = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
+
 /** JSON Schema shown to the operator in Paperclip's plugin settings. */
 export const configSchema = {
   type: "object",
   required: ["linearOrganizationId", "webhookSecret", "linearClientId", "linearClientSecret"],
   properties: {
     linearOrganizationId: { type: "string", title: "Linear workspace id" },
-    webhookSecret: { type: "string", title: "Linear webhook signing secret", format: "secret-ref" },
+    webhookSecret: {
+      type: "string",
+      title: "Linear webhook signing secret",
+      format: "secret-ref",
+      pattern: secretIdPattern,
+    },
     linearClientId: { type: "string", title: "Linear OAuth app client id" },
-    linearClientSecret: { type: "string", title: "Linear OAuth app client secret", format: "secret-ref" },
+    linearClientSecret: {
+      type: "string",
+      title: "Linear OAuth app client secret",
+      format: "secret-ref",
+      pattern: secretIdPattern,
+    },
     mode: { type: "string", enum: ["observe", "act"], default: "observe", title: "Mode" },
     states: {
       type: "object",

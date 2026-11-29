@@ -14,13 +14,16 @@ const stored = {
   mode: "observe",
 };
 
-type Schema = { type?: string; format?: string; properties?: Record<string, Schema> };
+type Schema = { type?: string; format?: string; pattern?: string; properties?: Record<string, Schema> };
 
 /**
- * Paperclip server v2026.1117.0 (plugin-config-validator.ts, secretRefsAsIds)
- * puts the secret id in place of each binding in a `format: "secret-ref"` field
- * before it validates the config. A binding is replaced only when the server's
- * own envBindingSecretRefSchema accepts it.
+ * A copy of Paperclip server v2026.1117.0
+ * server/src/services/plugin-config-validator.ts, secretRefsAsIds. It omits
+ * the walk into allOf, anyOf, oneOf and arrays, which configSchema does not use.
+ *
+ * The server puts the secret id in place of each binding in a
+ * `format: "secret-ref"` field before it validates the config. It replaces a
+ * binding only when its own envBindingSecretRefSchema accepts it.
  */
 function secretRefsAsIds(value: unknown, schema: Schema): unknown {
   if (schema.format === "secret-ref") {
@@ -37,6 +40,22 @@ function secretRefsAsIds(value: unknown, schema: Schema): unknown {
   return value;
 }
 
+/** The `type` and `pattern` problems of each top-level property, as Ajv reports them. */
+function problems(config: Record<string, unknown>): string[] {
+  const validated = secretRefsAsIds(config, configSchema as Schema) as Record<string, unknown>;
+  const found: string[] = [];
+  for (const [key, propertySchema] of Object.entries(configSchema.properties as Record<string, Schema>)) {
+    if (!(key in validated)) continue;
+    const value = validated[key];
+    if (propertySchema.type !== undefined && jsonType(value) !== propertySchema.type) {
+      found.push(`${key} must be ${propertySchema.type}`);
+    } else if (propertySchema.pattern !== undefined && !new RegExp(propertySchema.pattern, "u").test(String(value))) {
+      found.push(`${key} must match pattern`);
+    }
+  }
+  return found;
+}
+
 /** The JSON Schema type name of a value, as Ajv's `type` keyword sees it. */
 function jsonType(value: unknown): string {
   if (value === null) return "null";
@@ -45,23 +64,28 @@ function jsonType(value: unknown): string {
 }
 
 describe("configSchema", () => {
-  // The repo has no Ajv dependency, so this test checks the `type` keyword of
-  // each top-level property by hand. That is the keyword the server rejected
-  // with "must be object" when the secret-ref fields were declared as objects.
-  it("matches the secret ids the server validates in place of the bindings (types checked by hand, no Ajv in the repo)", () => {
+  // The repo has no Ajv dependency, so these tests check the `type` and
+  // `pattern` keywords of each top-level property by hand. The server rejected
+  // a config with "must be object" when the secret-ref fields were objects.
+  it("accepts the secret ids the server validates in place of the bindings", () => {
     const validated = secretRefsAsIds(stored, configSchema as Schema) as Record<string, unknown>;
     expect(validated.webhookSecret).toBe(webhookSecretId);
     expect(validated.linearClientSecret).toBe(clientSecretId);
-    for (const [key, propertySchema] of Object.entries(configSchema.properties as Record<string, Schema>)) {
-      if (!(key in validated) || propertySchema.type === undefined) continue;
-      expect({ key, type: jsonType(validated[key]) }).toEqual({ key, type: propertySchema.type });
-    }
+    expect(problems(stored)).toEqual([]);
+  });
+
+  it("refuses a plaintext secret in a secret-ref field", () => {
+    expect(problems({ ...stored, webhookSecret: "lin_wh_plain" })).toEqual(["webhookSecret must match pattern"]);
   });
 
   it("declares every secret-ref field as a string", () => {
-    for (const [key, propertySchema] of Object.entries(configSchema.properties as Record<string, Schema>)) {
-      if (propertySchema.format === "secret-ref") expect({ key, type: propertySchema.type }).toEqual({ key, type: "string" });
-    }
+    const secretRefs = Object.entries(configSchema.properties as Record<string, Schema>).filter(
+      ([, propertySchema]) => propertySchema.format === "secret-ref",
+    );
+    expect(secretRefs.map(([key, propertySchema]) => [key, propertySchema.type])).toEqual([
+      ["webhookSecret", "string"],
+      ["linearClientSecret", "string"],
+    ]);
   });
 });
 
