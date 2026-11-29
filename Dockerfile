@@ -25,4 +25,4 @@ COPY --from=build /src/dist /opt/paperclip-plugins/paperclip-linear/dist
 # The SSH sandbox provider (github.com/ryanjdillon/paperclip-image, sandbox-ssh/):
 # the environment driver that runs sandbox agents, such as gemini_local over
 # ACP, on an SSH server. Its image holds only /package.json and /dist.
-COPY --from=ghcr.io/ryanjdillon/paperclip-sandbox-ssh@sha256:e08b88c85c4ff3d5fb940068df6f87ea7c502e2813c8767e628da9d33f628d64 / /opt/paperclip-plugins/sandbox-ssh/
+COPY --from=ghcr.io/ryanjdillon/paperclip-sandbox-ssh@sha256:c153d9271b33ee723e8c807acbfaf0f38bc629516899bf4cc23bf8a29ebbddf2 / /opt/paperclip-plugins/sandbox-ssh/
