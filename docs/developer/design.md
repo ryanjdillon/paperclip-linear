@@ -35,7 +35,8 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
   401.
 - **Webhook handler.** First reads the delivery's type and action. It
   answers every delivery that is not an agent session `created` or
-  `prompted` event at once, and does nothing else for it. Paperclip allows
+  `prompted` event, or a `Comment` `create` event, at once, and does nothing
+  else for it. Paperclip allows
   30 secret resolves a minute for each company and plugin, and bursts of
   issue and comment events used up that limit (DIL-865). For an agent
   session event, the handler finds the company from the payload's Linear
@@ -52,6 +53,19 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
   The SDK awaits the handler before the host answers, so the handler cannot
   answer first; a test keeps a routed intake under half that limit. If that
   proves too slow, the read and task creation move to a job.
+- **Comment import.** A `Comment` `create` delivery passes the same checks
+  (ADR 0008). The handler finds the Paperclip task whose origin is the
+  comment's Linear issue and that has a routed session link. A comment on
+  an issue with no such task is dropped with no call to Linear. Then the
+  handler reads the comment from Linear as the app and skips it if the app
+  wrote it, if no person wrote it, or if it is in an agent session thread of
+  the app. A reply in that thread comes as a `prompted` event. The handler
+  records the Linear comment id (`linear-comment:<id>`) before it adds the
+  Paperclip comment, and skips a recorded id. The comment gives the author's
+  Linear name and the comment's Linear URL. A comment that the plugin adds
+  does not wake the assignee (SDK `PluginIssuesClient.createComment`), so the
+  handler requests a wake with the key `linear-comment:<id>`. A done or
+  cancelled task gets the comment and no wake.
 - **Event handlers.** Turn Paperclip events into Linear activities and state
   moves (table in [user docs](../user/index.md#what-shows-up-in-linear)).
 - **Reconcile job.** Plugin events arrive at most once, so every 5 minutes the
@@ -155,7 +169,10 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
   marker.
 - Inbound events are dropped when their body carries a `pc:` marker or their
   entity and change match a row in `outbound`. Never by actor: agents write as
-  the same Linear app, and their work must come through.
+  the same Linear app, and their work must come through. Comments are the
+  exception (ADR 0008): a comment by the app is dropped, because the
+  plugin's activities and the agents' comments come from Paperclip already.
+- An imported Linear comment id is recorded, and is not imported again.
 - Paperclip writes made by the plugin have `actorType: plugin`, and the event
   handlers ignore them.
 - Every wakeup passes an idempotency key.

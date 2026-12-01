@@ -10,6 +10,24 @@ Delegate a Linear issue to the plugin's Linear agent. The plugin replies in
 the issue's agent session within seconds, creates the linked Paperclip task,
 and wakes the agent the task is routed to.
 
+## Comments from Linear
+
+A comment that a person adds on a delegated Linear issue goes to the linked
+Paperclip task as a comment, and wakes the agent. The comment starts with
+the author's Linear name and a link to the comment in Linear. These comments
+do not go to Paperclip:
+
+- comments by the plugin's Linear app, which agents also write as;
+- comments by other apps and bots;
+- replies in the agent session thread. The plugin sends these as follow-ups
+  instead;
+- edits and deletions of a comment;
+- comments on an issue with no Paperclip task, for example while the plugin
+  waits for you to name a lead.
+
+A comment on a task that is done or cancelled is added, and the agent is not
+woken. In `observe` mode nothing is added.
+
 ## Routing
 
 The plugin picks the Paperclip project and lead agent for an issue in this

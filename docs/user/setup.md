@@ -11,8 +11,9 @@ Create an OAuth application (Linear → Settings → API → OAuth applications)
 - Webhooks: agent session events, issues, and comments, sent to
   `https://<paperclip host>/api/plugins/ryanjdillon.paperclip-linear/webhooks/linear`.
   Paperclip must be reachable from the internet at that address. The plugin
-  acts only on agent session events today. It answers issue and comment
-  events at once and does nothing with them.
+  acts on agent session events and on new comments. Without comment events,
+  people's comments outside the agent session thread do not reach the agents. It answers issue events and
+  comment edits at once and does nothing with them.
 
 Keep the client id, client secret, and webhook signing secret in Paperclip's
 secret store.

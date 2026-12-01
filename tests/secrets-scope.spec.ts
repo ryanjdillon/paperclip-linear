@@ -75,7 +75,7 @@ describe("secret resolution names the company", () => {
     );
     expect(outcome).toBe("accepted");
     expect(calls).toContainEqual({ companyId, configPath: "linearClientSecret" });
-    expect(harness.logs.filter((l) => l.message === "Failed to handle a Linear agent session event")).toEqual([]);
+    expect(harness.logs.filter((l) => l.message === "Failed to handle a Linear delivery")).toEqual([]);
     expect(harness.logs.some((l) => l.message === "Handled a Linear agent session event")).toBe(true);
   });
 
