@@ -62,7 +62,7 @@ export interface FakeComment {
   body: string;
   url: string;
   issueId: string | null;
-  user: { id: string; name: string; displayName: string; app: boolean } | null;
+  user: { id: string; name: string; displayName: string; app: boolean; guest?: boolean } | null;
   botActor?: { name: string } | null;
   agentSession?: { appUser: { id: string } } | null;
   parent?: { agentSession?: { appUser: { id: string } } | null } | null;
@@ -137,7 +137,7 @@ export function fakeLinear(
     }
     if (query.includes("query Comment(")) {
       // The fields the comment import reads, so a renamed field fails a test.
-      for (const field of ["viewer { id }", "user { id name displayName app }", "botActor", "agentSession { appUser { id } }", "parent {"]) {
+      for (const field of ["viewer { id }", "user { id name displayName app guest }", "botActor", "agentSession { appUser { id } }", "parent {"]) {
         expect(query).toContain(field);
       }
       commentQueries.push(variables.id!);

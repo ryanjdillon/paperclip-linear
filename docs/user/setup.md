@@ -14,6 +14,9 @@ Create an OAuth application (Linear → Settings → API → OAuth applications)
   acts on agent session events and on new comments. Without comment events,
   people's comments outside the agent session thread do not reach the agents. It answers issue events and
   comment edits at once and does nothing with them.
+- Agents get only the app's token (below). Do not give an agent a Linear API
+  key or OAuth token of a person: its comments then come back as that
+  person's comments and wake the agent again.
 
 Keep the client id, client secret, and webhook signing secret in Paperclip's
 secret store.

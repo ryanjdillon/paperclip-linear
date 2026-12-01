@@ -14,7 +14,16 @@ export type CommentOutcome =
   | "not_human"
   | "session_thread"
   | "observed"
-  | "imported";
+  | "failed"
+  | "imported"
+  | "imported_no_wake";
+
+/** Comment wakes for one task in a rolling hour; later comments are added without a wake. */
+export const COMMENT_WAKES_PER_HOUR = 6;
+const HOUR_MS = 60 * 60 * 1000;
+
+/** Task statuses Paperclip refuses to wake (host `requestWakeup`, v2026.1117.0). */
+const UNWAKEABLE = ["backlog", "done", "cancelled"];
 
 /** A Linear `Comment` data change delivery; `data` is the comment. */
 export interface CommentPayload {
@@ -35,6 +44,11 @@ export function commentKey(linearCommentId: string) {
   return { scopeKind: "instance", stateKey: `linear-comment:${linearCommentId}` } as const;
 }
 
+/** When comment imports woke a task, for the loop guard. */
+export function commentWakesKey(paperclipIssueId: string) {
+  return { scopeKind: "instance", stateKey: `linear-comment-wakes:${paperclipIssueId}` } as const;
+}
+
 /** Linear comments that an import handles now, in this worker. */
 const inImport = new Set<string>();
 
@@ -50,8 +64,16 @@ const inImport = new Set<string>();
  * - with no Linear user, or by another app or a bot;
  * - in an agent session thread of this app: a reply there comes as a
  *   `prompted` session event, which intake forwards.
+ *
+ * The comment names its author, the author's Linear user id, and whether
+ * the author delegated the issue: any member or guest of the workspace who
+ * can see the issue reaches the agent this way.
  */
-export async function handleCommentEvent(deps: CommentDeps, payload: CommentPayload): Promise<CommentOutcome> {
+export async function handleCommentEvent(
+  deps: CommentDeps,
+  payload: CommentPayload,
+  now = Date.now(),
+): Promise<CommentOutcome> {
   const { ctx, linear, companyId, config } = deps;
   if (payload.action === undefined || !HANDLED_COMMENT_ACTIONS.includes(payload.action)) return "ignored";
   const commentId = payload.data?.id;
@@ -60,8 +82,9 @@ export async function handleCommentEvent(deps: CommentDeps, payload: CommentPayl
 
   // Find the link before a call to Linear: most comments are on issues that
   // are not linked.
-  const task = await linkedTask(ctx, companyId, issueId);
-  if (!task) return "unlinked";
+  const linked = await linkedTask(ctx, companyId, issueId);
+  if (!linked) return "unlinked";
+  const { task, link } = linked;
   // Claim the comment before the next await, as intake claims a session, so
   // two deliveries of one comment at the same time import it once.
   if (inImport.has(commentId)) return "duplicate_comment";
@@ -73,49 +96,99 @@ export async function handleCommentEvent(deps: CommentDeps, payload: CommentPayl
     if (!comment.author || comment.author.app || comment.bot) return "not_human";
     if (comment.inAppSessionThread) return "session_thread";
     if (config.mode === "observe") {
-      ctx.logger.info("Observe mode: would import a Linear comment", { commentId, task: task.id });
+      ctx.logger.info("Observe mode: would import a Linear comment", { commentId, taskId: task.id });
       return "observed";
     }
     // Record the import before the write, so that no later call adds the
     // comment again. A write that fails is lost: Linear does not send the
     // delivery again once its id is recorded.
-    const record = { taskId: task.id, at: new Date().toISOString() };
+    const record = { taskId: task.id, at: new Date(now).toISOString() };
     await ctx.state.set(commentKey(commentId), record);
-    const body = `${comment.author.name} commented in Linear (${comment.url}):\n\n${comment.body}`;
-    const created = await ctx.issues.createComment(task.id, body, companyId);
-    await ctx.state.set(commentKey(commentId), { ...record, paperclipCommentId: created.id });
-    // A comment the plugin writes never wakes the assignee (SDK
-    // `PluginIssuesClient.createComment`), so wake it here. A closed task
-    // keeps the comment and is not woken.
-    if (task.status !== "done" && task.status !== "cancelled") {
-      await ctx.issues.requestWakeup(task.id, companyId, {
-        reason: "Comment in Linear",
-        idempotencyKey: `linear-comment:${commentId}`,
+    const author = comment.author;
+    const role =
+      author.id === link.delegatedBy
+        ? "delegated this issue"
+        : author.guest
+          ? "workspace guest, not the delegator"
+          : "workspace member, not the delegator";
+    const body = `${author.name} (${role}; linear:${author.id}) commented in Linear (${comment.url}):\n\n${comment.body}`;
+    let created;
+    try {
+      created = await ctx.issues.createComment(task.id, body, companyId);
+    } catch (error) {
+      ctx.logger.error("Could not add a Linear comment to its Paperclip task", {
+        commentId,
+        url: comment.url,
+        taskId: task.id,
+        error: String(error),
       });
+      return "failed";
     }
-    return "imported";
+    await ctx.state.set(commentKey(commentId), { ...record, paperclipCommentId: created.id });
+    return (await wakeForComment(ctx, companyId, task, commentId, now)) ? "imported" : "imported_no_wake";
   } finally {
     inImport.delete(commentId);
   }
 }
 
 /**
- * The Paperclip task routed from a Linear issue. Paperclip tasks keep the
- * Linear issue id as their origin, so links made before the import existed
- * are found too. When the issue was delegated more than once, the newest
- * open task wins, then the newest closed one.
+ * Wake the task's agent for an imported comment. A comment the plugin writes
+ * never wakes the assignee (SDK `PluginIssuesClient.createComment`). The
+ * host refuses a wake for a backlog, done, or cancelled task, and for a task
+ * with an open blocker. The loop guard allows `COMMENT_WAKES_PER_HOUR` wakes
+ * for each task. Returns true when the host queued a wake.
  */
-async function linkedTask(ctx: PluginContext, companyId: string, linearIssueId: string): Promise<Issue | null> {
+async function wakeForComment(ctx: PluginContext, companyId: string, task: Issue, commentId: string, now: number): Promise<boolean> {
+  const meta = { commentId, taskId: task.id, status: task.status };
+  if (UNWAKEABLE.includes(task.status)) {
+    ctx.logger.info("Added a Linear comment to a task that is not woken in its status", meta);
+    return false;
+  }
+  const wakes = (((await ctx.state.get(commentWakesKey(task.id))) as number[] | null) ?? []).filter((t) => now - t < HOUR_MS);
+  if (wakes.length >= COMMENT_WAKES_PER_HOUR) {
+    ctx.logger.warn("Linear comments woke this task too often in the last hour; added the comment without a wake", {
+      ...meta,
+      limit: COMMENT_WAKES_PER_HOUR,
+    });
+    return false;
+  }
+  await ctx.state.set(commentWakesKey(task.id), [...wakes, now]);
+  try {
+    const { queued } = await ctx.issues.requestWakeup(task.id, companyId, {
+      reason: "Comment in Linear",
+      idempotencyKey: `linear-comment:${commentId}`,
+    });
+    if (!queued) ctx.logger.warn("Paperclip did not queue a wake for a Linear comment", { ...meta, queued });
+    return queued;
+  } catch (error) {
+    ctx.logger.error("Paperclip refused a wake for a Linear comment", { ...meta, error: String(error) });
+    return false;
+  }
+}
+
+/**
+ * The Paperclip task routed from a Linear issue, and its session link.
+ * Paperclip tasks keep the Linear issue id as their origin, so links made
+ * before the import existed are found too. When the issue was delegated more
+ * than once, the newest open task wins, then the newest closed one.
+ */
+async function linkedTask(
+  ctx: PluginContext,
+  companyId: string,
+  linearIssueId: string,
+): Promise<{ task: Issue; link: SessionLink } | null> {
   const tasks = await ctx.issues.list({ companyId, originKind: ORIGIN_KIND, originId: linearIssueId });
-  const linked: Issue[] = [];
+  const linked: Array<{ task: Issue; link: SessionLink }> = [];
   for (const task of tasks) {
     const sessionId = (await ctx.state.get(taskKey(task.id))) as string | null;
     if (!sessionId) continue;
     const link = (await ctx.state.get(sessionKey(sessionId))) as SessionLink | null;
-    if (link?.status === "routed" && link.paperclipIssueId === task.id) linked.push(task);
+    if (link?.status === "routed" && link.paperclipIssueId === task.id && link.linearIssueId === linearIssueId) {
+      linked.push({ task, link });
+    }
   }
   const closed = (t: Issue) => t.status === "done" || t.status === "cancelled";
-  linked.sort((a, b) => Number(closed(a)) - Number(closed(b)) || time(b.createdAt) - time(a.createdAt));
+  linked.sort((a, b) => Number(closed(a.task)) - Number(closed(b.task)) || time(b.task.createdAt) - time(a.task.createdAt));
   return linked[0] ?? null;
 }
 

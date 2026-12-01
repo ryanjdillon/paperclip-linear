@@ -13,9 +13,18 @@ and wakes the agent the task is routed to.
 ## Comments from Linear
 
 A comment that a person adds on a delegated Linear issue goes to the linked
-Paperclip task as a comment, and wakes the agent. The comment starts with
-the author's Linear name and a link to the comment in Linear. These comments
-do not go to Paperclip:
+Paperclip task as a comment, and wakes the agent. Any member or guest of the
+workspace who can see the issue reaches the agent this way. The comment
+starts with the author's Linear name, the author's Linear user id, whether
+the author delegated the issue, and a link to the comment in Linear, for
+example:
+
+```text
+ryan (delegated this issue; linear:<user id>) commented in Linear (<url>):
+kim (workspace member, not the delegator; linear:<user id>) commented in Linear (<url>):
+```
+
+These comments do not go to Paperclip:
 
 - comments by the plugin's Linear app, which agents also write as;
 - comments by other apps and bots;
@@ -25,8 +34,18 @@ do not go to Paperclip:
 - comments on an issue with no Paperclip task, for example while the plugin
   waits for you to name a lead.
 
-A comment on a task that is done or cancelled is added, and the agent is not
-woken. In `observe` mode nothing is added.
+The agent is woken for a task in any status except `backlog`, `done`, and
+`cancelled`; `blocked` and `in_review` tasks are woken. Paperclip also
+refuses a wake for a task with an open blocker, or when the agent's budget
+is used up. In these cases the comment is added and the agent is not woken.
+Comments wake one task at most 6 times in an hour. Later comments in that
+hour are added without a wake, and the plugin logs a warning.
+
+Give agents only the Linear app's token, never a Linear credential of a
+person. A comment written with a person's credential comes back as that
+person's comment and wakes the agent again.
+
+In `observe` mode nothing is added.
 
 ## Routing
 
