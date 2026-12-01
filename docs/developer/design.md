@@ -62,10 +62,14 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
   the app. A reply in that thread comes as a `prompted` event. The handler
   records the Linear comment id (`linear-comment:<id>`) before it adds the
   Paperclip comment, and skips a recorded id. The comment gives the author's
-  Linear name and the comment's Linear URL. A comment that the plugin adds
-  does not wake the assignee (SDK `PluginIssuesClient.createComment`), so the
-  handler requests a wake with the key `linear-comment:<id>`. A done or
-  cancelled task gets the comment and no wake.
+  Linear name and user id, whether the author delegated the issue, and the
+  comment's Linear URL. A comment that the plugin adds does not wake the
+  assignee (SDK `PluginIssuesClient.createComment`), so the handler requests
+  a wake with the key `linear-comment:<id>`. A `backlog`, `done`, or
+  `cancelled` task gets the comment and no wake. A loop guard
+  (`linear-comment-wakes:<task id>`) allows 6 comment wakes for each task in
+  a rolling hour. A failed write, a refused wake, and a wake that the host
+  did not queue are logged with the comment id and the task.
 - **Event handlers.** Turn Paperclip events into Linear activities and state
   moves (table in [user docs](../user/index.md#what-shows-up-in-linear)).
 - **Reconcile job.** Plugin events arrive at most once, so every 5 minutes the

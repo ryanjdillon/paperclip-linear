@@ -168,7 +168,7 @@ export class LinearApi {
    */
   async comment(id: string): Promise<LinearComment> {
     const data = await this.graphql<{ viewer: { id: string }; comment: RawComment }>(
-      `query Comment($id: String!) { viewer { id } comment(id: $id) { id body url issueId user { id name displayName app } botActor { name } agentSession { appUser { id } } parent { agentSession { appUser { id } } } } }`,
+      `query Comment($id: String!) { viewer { id } comment(id: $id) { id body url issueId user { id name displayName app guest } botActor { name } agentSession { appUser { id } } parent { agentSession { appUser { id } } } } }`,
       { id },
     );
     const raw = data.comment;
@@ -179,7 +179,9 @@ export class LinearApi {
       body: raw.body,
       url: raw.url,
       issueId: raw.issueId ?? null,
-      author: raw.user ? { id: raw.user.id, name: raw.user.displayName || raw.user.name, app: raw.user.app } : null,
+      author: raw.user
+        ? { id: raw.user.id, name: raw.user.displayName || raw.user.name, app: raw.user.app, guest: raw.user.guest === true }
+        : null,
       bot: raw.botActor != null,
       byApp: raw.user?.id === appUserId,
       inAppSessionThread: sessionApps.includes(appUserId),
@@ -242,7 +244,7 @@ interface RawComment {
   body: string;
   url: string;
   issueId?: string | null;
-  user?: { id: string; name: string; displayName?: string | null; app: boolean } | null;
+  user?: { id: string; name: string; displayName?: string | null; app: boolean; guest?: boolean } | null;
   botActor?: { name?: string | null } | null;
   agentSession?: { appUser?: { id: string } | null } | null;
   parent?: { agentSession?: { appUser?: { id: string } | null } | null } | null;
@@ -255,12 +257,17 @@ export interface LinearComment {
   url: string;
   issueId: string | null;
   /** The Linear user who wrote it; null when Linear records no user. */
-  author: { id: string; name: string; app: boolean } | null;
+  author: { id: string; name: string; app: boolean; guest: boolean } | null;
   /** Linear credits a bot (an integration) with the comment. */
   bot: boolean;
   /** The author is this app: the plugin or an agent with the app token wrote it. */
   byApp: boolean;
-  /** The comment is the root of, or a reply in, an agent session thread of this app. */
+  /**
+   * The comment is the root of, or a reply in, an agent session thread of
+   * this app. Linear gives only the earliest session of a comment
+   * (`Comment.agentSession`; the schema has no list of sessions), so a later
+   * session of this app on the same comment is not seen.
+   */
   inAppSessionThread: boolean;
 }
 
