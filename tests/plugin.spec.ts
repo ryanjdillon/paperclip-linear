@@ -86,7 +86,14 @@ describe("Linear webhook handling", () => {
     expect(await handleLinearWebhook(harness.ctx, delivery(body), now)).toBe("unknown_organization");
   });
 
-  it("ignores issue and comment deliveries without resolving the secret", async () => {
+  it("accepts a comment creation and ignores it when its issue has no link", async () => {
+    const body = { organizationId: orgId, type: "Comment", action: "create", data: { id: "c-1", issueId: "lin-x" }, webhookTimestamp: now };
+    expect(await handleLinearWebhook(harness.ctx, delivery(body), now)).toBe("accepted");
+    expect(harness.logs.some((l) => l.message === "Handled a Linear comment" && l.meta?.outcome === "unlinked")).toBe(true);
+    expect(await handleLinearWebhook(harness.ctx, delivery(body), now)).toBe("duplicate");
+  });
+
+  it("ignores issue deliveries and comment changes without resolving the secret", async () => {
     let resolves = 0;
     const resolve = harness.ctx.secrets.resolve;
     harness.ctx.secrets.resolve = async (...args) => {
@@ -95,7 +102,8 @@ describe("Linear webhook handling", () => {
     };
     const bodies = [
       { type: "Issue", action: "remove" },
-      { type: "Comment", action: "create" },
+      { type: "Comment", action: "update" },
+      { type: "Comment", action: "remove" },
       { type: "AgentSessionEvent", action: "unknown" },
       { action: "created" },
     ];

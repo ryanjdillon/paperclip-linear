@@ -11,3 +11,4 @@ One file per decision, from 2026-11-10. To change one, add a record that superse
 | 0005 | [Shape the data model like upstream's External Task Protocol draft](0005-external-task-protocol.md) |
 | 0006 | [A Paperclip plugin, with a reconcile job](0006-plugin-not-bridge.md) |
 | 0007 | [Agents write to Linear through the built-in connection with an app token](0007-builtin-connection-app-token.md) |
+| 0008 | [Import people's Linear comments; skip the app's own by author](0008-import-linear-comments.md) |

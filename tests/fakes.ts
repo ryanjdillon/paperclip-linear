@@ -56,6 +56,33 @@ export function appSession(id: string, now: number, ageMs: number, extra: Partia
   };
 }
 
+/** A comment as the fake's comment query returns it. */
+export interface FakeComment {
+  id: string;
+  body: string;
+  url: string;
+  issueId: string | null;
+  user: { id: string; name: string; displayName: string; app: boolean } | null;
+  botActor?: { name: string } | null;
+  agentSession?: { appUser: { id: string } } | null;
+  parent?: { agentSession?: { appUser: { id: string } } | null } | null;
+}
+
+/** A person's top-level comment on the delegated issue. */
+export function humanComment(id = "lin-comment-1", extra: Partial<FakeComment> = {}): FakeComment {
+  return {
+    id,
+    body: "Use the DevKitC-1 footprint.",
+    url: `https://linear.app/x/issue/DIL-1#comment-${id}`,
+    issueId: "lin-issue-1",
+    user: { id: "user-ryan", name: "Ryan Dillon", displayName: "ryan", app: false },
+    botActor: null,
+    agentSession: null,
+    parent: null,
+    ...extra,
+  };
+}
+
 /**
  * A fake Linear: mints tokens, answers the issue query, records every write.
  * The issue is in `stateTeamId` unless `teamId` says otherwise; null gives no team.
@@ -64,11 +91,13 @@ export function appSession(id: string, now: number, ageMs: number, extra: Partia
 export function fakeLinear(
   issue: { labels: string[]; projectId: string | null; stateType?: string; teamId?: string | null },
   sessions: FakeSession[] = [],
+  comments: FakeComment[] = [],
 ) {
   const activities: Array<{ type: string; body: string }> = [];
   const urls: Array<{ label: string; url: string }> = [];
   const stateMoves: Array<{ id: string; stateId: string }> = [];
   const teamQueries: Array<{ issue: string; state: string }> = [];
+  const commentQueries: string[] = [];
   let tokens = 0;
   const fetch: Fetch = async (url, init) => {
     if (url === LINEAR_TOKEN_URL) {
@@ -106,6 +135,16 @@ export function fakeLinear(
       const team = issue.teamId === null ? null : { id: issue.teamId ?? stateTeamId };
       return ok({ issue: { team }, workflowState: { team: { id: stateTeamId } } });
     }
+    if (query.includes("query Comment(")) {
+      // The fields the comment import reads, so a renamed field fails a test.
+      for (const field of ["viewer { id }", "user { id name displayName app }", "botActor", "agentSession { appUser { id } }", "parent {"]) {
+        expect(query).toContain(field);
+      }
+      commentQueries.push(variables.id!);
+      const comment = comments.find((c) => c.id === variables.id);
+      if (!comment) return { status: 200, ok: true, json: async () => ({ errors: [{ message: "Entity not found: Comment" }] }) };
+      return ok({ viewer: { id: appUserId }, comment });
+    }
     if (query.includes("IssueState")) return ok({ issue: { state: { type: issue.stateType ?? "started" } } });
     return ok({
       issue: {
@@ -127,6 +166,7 @@ export function fakeLinear(
     urls,
     stateMoves,
     teamQueries,
+    commentQueries,
     tokenCount: () => tokens,
     api: new LinearApi(fetch, new AppTokenSource(fetch, "client-1", "secret")),
   };

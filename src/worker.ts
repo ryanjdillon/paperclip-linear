@@ -1,5 +1,6 @@
 import { definePlugin, runWorker, type PluginContext, type PluginWebhookInput } from "@paperclipai/plugin-sdk";
 import { organizationKey, parseConfig, type LinearConfig } from "./config.js";
+import { HANDLED_COMMENT_ACTIONS, handleCommentEvent, type CommentPayload } from "./comments.js";
 import { HANDLED_SESSION_ACTIONS, handleAgentSessionEvent, type AgentSessionPayload } from "./intake.js";
 import { AppTokenSource, LinearApi, type Fetch } from "./linear/api.js";
 import { COMPANIES_KEY, RECONCILE_JOB, reconcileCompany } from "./reconcile.js";
@@ -52,19 +53,22 @@ function hostFetch(context: PluginContext): Fetch {
 /**
  * True for the deliveries the plugin acts on. The type and action are read
  * before the signature check. A forged value can only make the plugin skip a
- * delivery, and a skipped delivery has no effect. A new handler, such as the
- * comment import (DIL-990), must add its type and actions here, or the
- * webhook never gives it a delivery.
+ * delivery, and a skipped delivery has no effect. A new handler must add its
+ * type and actions here, or the webhook never gives it a delivery.
  */
 export function isHandledDelivery(body: unknown): boolean {
   const { type, action } = (body ?? {}) as { type?: unknown; action?: unknown };
-  return type === "AgentSessionEvent" && typeof action === "string" && HANDLED_SESSION_ACTIONS.includes(action);
+  if (typeof action !== "string") return false;
+  if (type === "AgentSessionEvent") return HANDLED_SESSION_ACTIONS.includes(action);
+  if (type === "Comment") return HANDLED_COMMENT_ACTIONS.includes(action);
+  return false;
 }
 
 /**
  * Handle one Linear delivery. Deliveries the plugin does not act on get an
  * answer at once. The host limits secret resolves to 30 a minute for each
- * company, and a burst of issue or comment events used up that limit.
+ * company, and a burst of issue or comment events used up that limit; the
+ * secret cache keeps the comment creations that the plugin acts on below it.
  * Webhooks carry no Paperclip company, so the Linear workspace id in the
  * payload selects the company. Never throws for a delivery that is surely
  * bad: a 502 would make Linear retry something that will never pass. It
@@ -120,13 +124,19 @@ export async function handleLinearWebhook(
   context.logger.info("Accepted a Linear delivery", { companyId, deliveryId: check.deliveryId, mode: parsed.config.mode });
   try {
     const linear = await linearFor(context, companyId, parsed.config, fetch);
-    const body = input.parsedBody as AgentSessionPayload;
-    const outcome = await handleAgentSessionEvent({ ctx: context, linear, companyId, config: parsed.config }, body);
-    context.logger.info("Handled a Linear agent session event", { companyId, outcome });
+    const deps = { ctx: context, linear, companyId, config: parsed.config };
+    if ((input.parsedBody as { type?: unknown }).type === "Comment") {
+      const outcome = await handleCommentEvent(deps, input.parsedBody as CommentPayload);
+      context.logger.info("Handled a Linear comment", { companyId, outcome });
+    } else {
+      const outcome = await handleAgentSessionEvent(deps, input.parsedBody as AgentSessionPayload);
+      context.logger.info("Handled a Linear agent session event", { companyId, outcome });
+    }
   } catch (error) {
     // The delivery id is already recorded, so a Linear retry would be dropped;
-    // the reconcile job (DIL-868) picks up sessions left unhandled.
-    context.logger.error("Failed to handle a Linear agent session event", { companyId, error: String(error) });
+    // the reconcile job (DIL-868) picks up sessions left unhandled. A comment
+    // whose import failed is not imported later.
+    context.logger.error("Failed to handle a Linear delivery", { companyId, error: String(error) });
   }
   return "accepted";
 }
