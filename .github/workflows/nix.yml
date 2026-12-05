@@ -18,4 +18,4 @@ concurrency:
 
 jobs:
   nix:
-    uses: ryanjdillon/workflows/.github/workflows/nix-check.yml@f7aa26b3ffb54bb032d2710a44296ec3b82a3f7e # v1.0.0
+    uses: ryanjdillon/workflows/.github/workflows/nix-check.yml@d5ac5616b002b89097752e2595473454941e843f # v1.6.0

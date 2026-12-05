@@ -20,7 +20,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: ryanjdillon/workflows/.github/workflows/docker-build-push.yml@ebb73dbf81f54d7bf8ddb23e5b8e0783e7926acd # v1.2.2
+    uses: ryanjdillon/workflows/.github/workflows/docker-build-push.yml@d5ac5616b002b89097752e2595473454941e843f # v1.6.0
     with:
       image: ryanjdillon/paperclip-linear
       platforms: linux/amd64,linux/arm64
