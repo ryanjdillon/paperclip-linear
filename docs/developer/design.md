@@ -75,25 +75,33 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
   a rolling hour. A failed write, a refused wake, and a wake that the host
   did not queue are logged with the comment id and the task.
 - **Owner queue** (ADR 0009, off until `ownerQueue` is set). An open
-  Paperclip issue assigned to a person and no agent, not from intake, gets
-  one Linear issue in the configured team, assigned to the owner. The
+  Paperclip issue that an agent created and assigned to the owner
+  (`paperclipUserId`), with no agent assignee and not from intake, gets one
+  Linear issue in the configured team, assigned to the owner. The
   `issue.created` and `issue.updated` events and the reconcile job sync it.
   The event handler reads the issue again, so it does not depend on the
   event payload. The plugin records `owner-mirror:<Paperclip id>` with the
   Linear id before `issueCreate`. That id is a UUID derived from the company
   and the Paperclip issue id, and `issueCreate` takes it as input, so a retry
-  or a second worker cannot make a second issue. `owner-mirror-linear:<Linear
+  or a second worker cannot make a second issue. After 3 failed creates with
+  no issue found by that id, the record becomes `lost` and the plugin stops
+  (no error text is read). `owner-mirror-linear:<Linear
   id>` maps back for comments and webhooks. `owner-mirror-open:<company>`
   lists the owner items that are not closed, because plugin state cannot be
   listed; edits of that list run one after another in the worker. A comment
-  on the Linear issue goes through the comment import and invokes the agent
-  that created the Paperclip issue (`agents.invoke`), because the issue's
-  assignee is a person. A close on one side closes the other: the webhook
+  on the Linear issue goes through the comment import. Only a comment whose
+  author is `assigneeLinearUserId` wakes an agent, also when Linear credits
+  a bot. The issue's assignee is a person, so the plugin uses
+  `agents.invoke`. That capability can start any company agent with any
+  prompt; the plugin invokes only the item's `createdByAgentId`, with a fixed
+  prompt that names the issue and holds no comment text. A close on one side
+  closes the other: the webhook
   takes `Issue` `update` deliveries with `updatedFrom.stateId`. Each close is
   recorded before it is written and marked `applied` after, and each side's
   state is read before the write, so the echo does nothing and a failed close
-  is tried again. When the issue goes back to an agent, the plugin comments
-  once on the Linear issue and leaves it open.
+  is tried again. Without `ownerQueue`, issue deliveries are dropped before
+  the secret resolve and the delivery record. When the issue goes back to an
+  agent, the plugin comments once on the Linear issue and leaves it open.
 - **Event handlers.** Turn Paperclip events into Linear activities and state
   moves (table in [user docs](../user/index.md#what-shows-up-in-linear)).
 - **Reconcile job.** Plugin events arrive at most once, so every 5 minutes the

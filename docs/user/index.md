@@ -59,16 +59,19 @@ plugin does it for them (ADR 0009).
   example `PCL-102: Approve the Q1 budget`. Its description is the Paperclip
   description and a link to the Paperclip issue.
 - Comment on the Linear issue to answer. Your comment goes to the Paperclip
-  issue, and the agent that created the issue is woken. The comment wake
-  limit applies (6 an hour for each issue).
+  issue, and the agent that created the issue is woken. Your comment counts
+  also when you write it through a tool with your own API key. The comment
+  wake limit applies (6 an hour for each issue). Comments by other people
+  are added to the Paperclip issue with their role, and do not wake the
+  agent.
 - Complete or cancel the Linear issue, and the Paperclip issue becomes
   `done` or `cancelled`. When the Paperclip issue is done or cancelled, the
   Linear issue moves to the team's completed or canceled state.
 - If the Paperclip issue goes back to an agent, the Linear issue stays open,
   and the plugin comments once that it no longer waits for you. Close it if
   you do not need it.
-- Issues that came from Linear, issues assigned to an agent, and closed
-  issues are not owner items. Later edits of the Paperclip title or
+- Issues that came from Linear, issues assigned to an agent or to another
+  person, issues that you created, and closed issues are not owner items. Later edits of the Paperclip title or
   description, and agents' Paperclip comments, do not go to Linear.
 
 ## Routing

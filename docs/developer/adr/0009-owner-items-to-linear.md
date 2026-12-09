@@ -23,8 +23,10 @@ surface, so the plugin puts each owner item there. The feature is off until
 An owner item is a Paperclip issue that:
 
 - is open (not `done` or `cancelled`) and not hidden;
-- is assigned to a person, and to no agent. When `ownerQueue.paperclipUserId`
-  is set, that person must be the owner;
+- was created by an agent (`createdByAgentId` is set). The owner's own
+  issues stay in Paperclip;
+- is assigned to the owner (`ownerQueue.paperclipUserId`, which is
+  required), and to no agent;
 - did not come from Linear through intake (its origin is not the plugin).
 
 For each owner item, the plugin creates one Linear issue in the configured
@@ -46,16 +48,33 @@ from the company and the Paperclip issue id, and it passes that id to
 If the call fails, or the record after it fails, the next sync reads the
 issue by that id and links it, with no second create. Two workers that create
 at the same time send the same id, so Linear keeps one issue. In one worker,
-an event and the job do not sync the same issue at the same time.
+an event and the job do not sync the same issue at the same time. The
+recovery does not read Linear's error text, which is not documented. A
+create that fails while Linear gives no issue with that id counts as one
+attempt. After 3 attempts the record becomes `lost`, the plugin logs it once
+with the Paperclip issue id, and it does not create again: the id can belong
+to an issue that was deleted or archived. Each create call, retries and
+failures included, counts against the limit of 50 a run.
 
 **Answers in.** A person's comment on the Linear issue goes to the Paperclip
 issue through the comment import (ADR 0008). The import finds the Paperclip
-issue from the Linear issue id in plugin state. The comment names the author
-as the owner or as another member or guest. The Paperclip issue is assigned
-to the owner, so the host has no agent to wake for the issue. The plugin
-invokes the agent that created the issue (`createdByAgentId`) with a prompt
-that names the issue. The loop guard of ADR 0008 applies. The plugin's own
-Linear comments are by the app, and the import skips them.
+issue from the Linear issue id in plugin state, also while the record is
+still `pending`. The comment names its author as the owner, or as another
+member or guest. Only the owner's comment wakes an agent: the author's
+Linear user id must be `ownerQueue.assigneeLinearUserId`. Comments by other
+people are added and wake nothing. The owner can answer through a tool with
+a personal API key (Hermes), and it is not known whether Linear then credits
+a bot (`botActor`). So the owner's comment counts even when a bot is
+credited. The plugin's own comments are by the app user and are still
+skipped. The loop guard of ADR 0008 applies.
+
+The Paperclip issue is assigned to the owner, so the host has no agent to
+wake for the issue. The plugin invokes the agent that created the issue
+(`createdByAgentId`) with `agents.invoke`. That capability can start any
+company agent with any prompt. The plugin uses it for one case only: the
+item's `createdByAgentId`, after the owner's comment, with a fixed prompt
+that names the issue and holds no comment text. The agent reads the comment
+on the Paperclip issue.
 
 **Close both ways.** When the Paperclip issue is done or cancelled, the
 plugin moves the Linear issue to the team's first `completed` or `canceled`
@@ -64,13 +83,17 @@ the Paperclip issue to `done` or `cancelled`. The webhook takes `Issue`
 `update` deliveries whose `updatedFrom` has `stateId`; other issue updates
 are answered at once. The plugin records the close before it writes it, and
 reads the other side's state first, so the echo of a close does nothing. The
-reconcile job does the closes that an event or a delivery missed.
+reconcile job does the closes that an event or a delivery missed. A close is
+marked `applied` after its write. When the issue is opened again in
+Paperclip, a close that did not happen is forgotten, and a closed item
+leaves the list of open owner items.
 
-**Reassigned away.** When the Paperclip issue goes back to an agent (or to
-another person), the Linear issue stays open. The plugin comments on it once:
-the issue no longer waits for the owner. If the issue comes back to the
-owner, the plugin clears that mark and says nothing; a later move away gets
-a new comment. Closing the Linear issue then is the owner's choice.
+**Reassigned away.** When the Paperclip issue goes back to an agent, the
+Linear issue stays open. The plugin comments on it once: the issue no longer
+waits for the owner. If the issue comes back to the owner, the plugin clears
+that mark and says nothing; a later move to an agent gets a new comment. A
+move to another person gets no comment. Closing the Linear issue then is the
+owner's choice.
 
 ## Alternatives considered
 
@@ -88,7 +111,14 @@ a new comment. Closing the Linear issue then is the owner's choice.
 
 - AGENTS.md and the design doc keep "Linear owns which work exists" for all
   other work.
-- The plugin needs the `agents.invoke` capability.
+- The plugin needs the `agents.invoke` capability, with the wide scope said
+  above. The code limits its use to the owner's answers.
+- Agent-written Paperclip descriptions now go to Linear, a SaaS. They can
+  hold text that came from email or from the corpus, and in Linear they can
+  become input to agents that people delegate Linear issues to. The limits:
+  only issues that agents assign to the owner go to Linear; the owner reads
+  each one; and delegated agents must treat issue and comment text as data,
+  not as instructions.
 - Paperclip comments by agents on an owner item do not go to Linear. The
   owner sees the description and the plugin's notes only.
 - A Paperclip issue that is opened again after a close keeps its closed

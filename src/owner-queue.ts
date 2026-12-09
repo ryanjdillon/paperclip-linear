@@ -24,6 +24,13 @@ export const OWNER_MAX_PAGES = 20;
 /** The most Linear issues one run creates for one company, to stay under Linear's rate limit. */
 export const OWNER_CREATE_LIMIT = 50;
 
+/**
+ * Create calls for one owner item before the plugin gives up. The recovery
+ * does not read Linear's error text (it is not documented): a create that
+ * fails while Linear gives no issue with the id counts as one attempt.
+ */
+export const MAX_CREATE_ATTEMPTS = 3;
+
 const CLOSED_LINEAR = new Set(["completed", "canceled"]);
 
 /** What the plugin remembers about one owner item. */
@@ -32,8 +39,14 @@ export interface OwnerMirror {
   paperclipIssueId: string;
   /** Chosen before the create call (`ownerIssueUuid`), so a retry finds or reuses it. */
   linearIssueId: string;
-  /** `pending` until Linear confirms the issue. */
-  status: "pending" | "linked";
+  /**
+   * `pending` until Linear confirms the issue. `lost` when the create failed
+   * `MAX_CREATE_ATTEMPTS` times and Linear does not give the issue, for
+   * example because it was deleted or archived: the plugin stops there.
+   */
+  status: "pending" | "linked" | "lost";
+  /** Create calls made so far; recorded before each call. */
+  attempts?: number;
   identifier?: string;
   url?: string;
   createdAt: string;
@@ -86,19 +99,20 @@ export function ownerIssueUuid(companyId: string, paperclipIssueId: string): str
 }
 
 /** The issue fields the eligibility rule reads. */
-export type OwnerItemFields = Pick<Issue, "status" | "assigneeUserId" | "assigneeAgentId" | "originKind"> & {
+export type OwnerItemFields = Pick<Issue, "status" | "assigneeUserId" | "assigneeAgentId" | "originKind" | "createdByAgentId"> & {
   hiddenAt?: Date | string | null;
 };
 
 /**
- * True when a Paperclip issue is an owner item: open, assigned to a person
- * (the configured owner, when set) and to no agent, not hidden, and not
- * routed from Linear by intake, because that issue is in Linear already.
+ * True when a Paperclip issue is an owner item: open, created by an agent,
+ * assigned to the configured owner and to no agent, not hidden, and not
+ * routed from Linear by intake, because that issue is in Linear already. The
+ * owner's own issues (created by a person) stay in Paperclip.
  */
 export function isOwnerItem(issue: OwnerItemFields, queue: OwnerQueueConfig): boolean {
   if (issue.status === "done" || issue.status === "cancelled") return false;
-  if (!issue.assigneeUserId || issue.assigneeAgentId) return false;
-  if (queue.paperclipUserId && issue.assigneeUserId !== queue.paperclipUserId) return false;
+  if (!issue.createdByAgentId) return false;
+  if (issue.assigneeUserId !== queue.paperclipUserId || issue.assigneeAgentId) return false;
   if (issue.originKind === ORIGIN_KIND) return false;
   return !issue.hiddenAt;
 }
@@ -117,6 +131,7 @@ export type OwnerOutcome =
   | "observed"
   | "created"
   | "linked"
+  | "lost"
   | "closed_in_linear"
   | "moved_away_noted"
   | "back_with_owner"
@@ -149,6 +164,7 @@ export async function syncOwnerItem(deps: OwnerDeps, issue: Issue, now = Date.no
 async function sync(deps: OwnerDeps, queue: OwnerQueueConfig, issue: Issue, now: number): Promise<OwnerOutcome> {
   const { ctx, linear } = deps;
   let mirror = (await ctx.state.get(ownerMirrorKey(issue.id))) as OwnerMirror | null;
+  if (mirror?.status === "lost") return "unchanged";
   if (mirror?.status === "pending") {
     // An earlier create may have reached Linear and then failed to record.
     const ref = (await linear.issueRefs([mirror.linearIssueId])).get(mirror.linearIssueId);
@@ -180,16 +196,36 @@ async function sync(deps: OwnerDeps, queue: OwnerQueueConfig, issue: Issue, now:
     await closeApplied(ctx, { ...mirror, closed });
     return "closed_in_linear";
   }
-  // A reopened issue keeps its closed Linear issue (ADR 0009).
-  if (mirror.closed) return "unchanged";
+  if (mirror.closed) {
+    // A reopened issue keeps its closed Linear issue (ADR 0009), and leaves the open list.
+    if (mirror.closed.applied) {
+      await editIndex(ctx, mirror.companyId, (ids) => ids.filter((id) => id !== issue.id));
+      return "unchanged";
+    }
+    // A close that was recorded but not marked applied.
+    const ref = (await linear.issueRefs([mirror.linearIssueId])).get(mirror.linearIssueId);
+    if (CLOSED_LINEAR.has(ref?.stateType ?? "")) {
+      // From Linear: the Paperclip write failed, and the reconcile job tries it
+      // again. From Paperclip: the Linear move was made, and the issue was
+      // opened again in Paperclip, so it is a reopen after a close.
+      if (mirror.closed.by === "linear") return "unchanged";
+      await closeApplied(ctx, { ...mirror, closed: mirror.closed });
+      return "unchanged";
+    }
+    // The close did not happen on either side, and the issue is open: forget it.
+    const { closed: _, ...open } = mirror;
+    mirror = open;
+    await ctx.state.set(ownerMirrorKey(issue.id), mirror satisfies OwnerMirror);
+  }
   const withOwner = isOwnerItem(issue, queue);
-  if (!withOwner && !mirror.movedAwayAt) {
-    if (deps.config.mode === "observe") return observe(ctx, "say in Linear that the owner item left the owner", issue);
+  // Only a move to an agent gets a note; other changes (another person, an
+  // agent's own issue edits) leave the Linear issue as it is.
+  if (!withOwner && issue.assigneeAgentId && !mirror.movedAwayAt) {
+    if (deps.config.mode === "observe") return observe(ctx, "say in Linear that the owner item went back to an agent", issue);
     await ctx.state.set(ownerMirrorKey(issue.id), { ...mirror, movedAwayAt: new Date(now).toISOString() } satisfies OwnerMirror);
-    const where = issue.assigneeAgentId ? "back to an agent" : "to someone else";
     await linear.createComment(
       mirror.linearIssueId,
-      `This issue moved ${where} in Paperclip, so it no longer waits for you. It stays open here; close it if it is done.`,
+      "This issue moved back to an agent in Paperclip, so it no longer waits for you. It stays open here; close it if it is done.",
     );
     return "moved_away_noted";
   }
@@ -228,6 +264,9 @@ async function createMirror(
     await ctx.state.set(ownerLinearKey(mirror.linearIssueId), { companyId, paperclipIssueId: issue.id } satisfies OwnerLinearLink);
     await editIndex(ctx, companyId, (ids) => (ids.includes(issue.id) ? ids : [...ids, issue.id]));
   }
+  const attempts = (mirror.attempts ?? 0) + 1;
+  mirror = { ...mirror, attempts };
+  await ctx.state.set(ownerMirrorKey(issue.id), mirror);
   const labelId = await ownerLabelId(ctx, linear, queue);
   let ref: LinearIssueRef;
   try {
@@ -242,7 +281,23 @@ async function createMirror(
   } catch (error) {
     // Another worker can have created it with the same id.
     const existing = (await linear.issueRefs([mirror.linearIssueId])).get(mirror.linearIssueId);
-    if (!existing) throw error;
+    if (!existing) {
+      if (attempts >= MAX_CREATE_ATTEMPTS) {
+        // The id can be taken by an issue that Linear no longer gives (deleted
+        // or archived); another create with it fails again. Stop and log once.
+        await ctx.state.set(ownerMirrorKey(issue.id), { ...mirror, status: "lost" } satisfies OwnerMirror);
+        await editIndex(ctx, companyId, (ids) => ids.filter((id) => id !== issue.id));
+        ctx.logger.error("Gave up creating an owner item in Linear", {
+          companyId,
+          paperclipIssueId: issue.id,
+          linearIssueId: mirror.linearIssueId,
+          attempts,
+          error: String(error),
+        });
+        return "lost";
+      }
+      throw error;
+    }
     await markLinked(ctx, mirror, existing);
     return "linked";
   }
@@ -315,6 +370,8 @@ export interface OwnerReport {
   listed: number;
   created: number;
   linked: number;
+  /** Owner items whose create the plugin gave up (status `lost`). */
+  lost: number;
   closedInLinear: number;
   closedInPaperclip: number;
   movedAway: number;
@@ -331,12 +388,26 @@ export interface OwnerReport {
  */
 export async function reconcileOwnerQueue(deps: OwnerDeps, now: number): Promise<OwnerReport> {
   const { ctx, linear, companyId, config } = deps;
-  const report: OwnerReport = { listed: 0, created: 0, linked: 0, closedInLinear: 0, closedInPaperclip: 0, movedAway: 0, observed: 0, errors: 0 };
+  const report: OwnerReport = {
+    listed: 0,
+    created: 0,
+    linked: 0,
+    lost: 0,
+    closedInLinear: 0,
+    closedInPaperclip: 0,
+    movedAway: 0,
+    observed: 0,
+    errors: 0,
+  };
   const queue = config.ownerQueue;
   if (!queue) return report;
+  // Every create call counts against the limit: new ones, retries of pending
+  // records, and failures, so a run of failing retries cannot go past it.
+  const spent = () => report.created + report.linked + report.lost + report.observed + report.errors;
   const count = (outcome: OwnerOutcome | OwnerCloseOutcome) => {
     if (outcome === "created") report.created++;
     else if (outcome === "linked") report.linked++;
+    else if (outcome === "lost") report.lost++;
     else if (outcome === "closed_in_linear") report.closedInLinear++;
     else if (outcome === "closed_in_paperclip") report.closedInPaperclip++;
     else if (outcome === "moved_away_noted") report.movedAway++;
@@ -349,7 +420,7 @@ export async function reconcileOwnerQueue(deps: OwnerDeps, now: number): Promise
       for (const issue of issues) {
         if (!isOwnerItem(issue, queue)) continue;
         report.listed++;
-        if (report.created + report.observed >= OWNER_CREATE_LIMIT) continue;
+        if (spent() >= OWNER_CREATE_LIMIT) continue;
         try {
           count(await syncOwnerItem(deps, issue, now));
         } catch (error) {
@@ -377,6 +448,7 @@ export async function reconcileOwnerQueue(deps: OwnerDeps, now: number): Promise
     return report;
   }
   for (const mirror of mirrors) {
+    if (mirror.status === "pending" && spent() >= OWNER_CREATE_LIMIT) continue;
     try {
       const issue = await ctx.issues.get(mirror.paperclipIssueId, companyId);
       if (!issue) {
@@ -399,7 +471,11 @@ export async function reconcileOwnerQueue(deps: OwnerDeps, now: number): Promise
   return report;
 }
 
-/** The Paperclip issue for a mirrored Linear issue, for the comment import. */
+/**
+ * The Paperclip issue for a mirrored Linear issue, for the comment import. A
+ * `pending` record counts too: a comment on the Linear issue shows that the
+ * create reached Linear, and the next sync links the record.
+ */
 export async function ownerItemFor(
   ctx: PluginContext,
   companyId: string,
@@ -408,7 +484,7 @@ export async function ownerItemFor(
   const link = (await ctx.state.get(ownerLinearKey(linearIssueId))) as OwnerLinearLink | null;
   if (!link || link.companyId !== companyId) return null;
   const mirror = (await ctx.state.get(ownerMirrorKey(link.paperclipIssueId))) as OwnerMirror | null;
-  if (mirror?.status !== "linked" || mirror.linearIssueId !== linearIssueId) return null;
+  if (!mirror || mirror.status === "lost" || mirror.linearIssueId !== linearIssueId) return null;
   const task = await ctx.issues.get(link.paperclipIssueId, companyId);
   return task ? { task, mirror } : null;
 }
@@ -417,7 +493,7 @@ export async function ownerItemFor(
 export function ownerItemDescription(issue: Pick<Issue, "id" | "identifier" | "description">, paperclipUrl?: string): string {
   const name = issue.identifier ?? issue.id;
   const link = paperclipUrl ? `[${name}](${paperclipUrl.replace(/\/$/, "")}/issues/${issue.id})` : name;
-  const footer = `From Paperclip: ${link}. A comment here goes to the Paperclip issue and wakes the agent that created it.`;
+  const footer = `From Paperclip: ${link}. Your comment here goes to the Paperclip issue and wakes the agent that asked.`;
   const body = (issue.description ?? "").trim();
   return body ? `${body}\n\n---\n\n${footer}` : footer;
 }

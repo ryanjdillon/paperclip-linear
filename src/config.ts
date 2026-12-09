@@ -44,10 +44,10 @@ export interface OwnerQueueConfig {
   /** A Linear label name, found in the team or the workspace; use it or labelId, not both. */
   labelName?: string;
   /**
-   * The owner's Paperclip user id. When set, only issues assigned to this
-   * user are owner items; otherwise an issue assigned to any person is one.
+   * The owner's Paperclip user id. Only issues assigned to this user are
+   * owner items, so issues of other people never go to the owner's Linear.
    */
-  paperclipUserId?: string;
+  paperclipUserId: string;
 }
 
 /**
@@ -88,13 +88,14 @@ export const configSchema = {
       type: "object",
       title: "Owner queue",
       description: "Mirror Paperclip issues assigned to the owner into Linear; leave empty to turn off",
-      required: ["teamId", "assigneeLinearUserId"],
+      // No `required` here: an empty section turns the queue off, and
+      // parseConfig asks for the fields once any field is set.
       properties: {
-        teamId: { type: "string", title: "Linear team id for owner items" },
-        assigneeLinearUserId: { type: "string", title: "The owner's Linear user id" },
+        teamId: { type: "string", title: "Linear team id for owner items (required)" },
+        assigneeLinearUserId: { type: "string", title: "The owner's Linear user id (required)" },
+        paperclipUserId: { type: "string", title: "The owner's Paperclip user id (required)" },
         labelId: { type: "string", title: "Linear label id for owner items" },
         labelName: { type: "string", title: "Linear label name for owner items (or labelId)" },
-        paperclipUserId: { type: "string", title: "The owner's Paperclip user id (any person when empty)" },
       },
     },
     routing: {
@@ -201,6 +202,7 @@ function parseOwnerQueue(value: unknown, problems: string[]): OwnerQueueConfig |
   }
   if (queue.teamId === undefined) problems.push("ownerQueue.teamId is required");
   if (queue.assigneeLinearUserId === undefined) problems.push("ownerQueue.assigneeLinearUserId is required");
+  if (queue.paperclipUserId === undefined) problems.push("ownerQueue.paperclipUserId is required");
   if (queue.labelId !== undefined && queue.labelName !== undefined) problems.push("ownerQueue needs labelId or labelName, not both");
   if (problems.length > before) return undefined;
   const trimmed = Object.fromEntries(Object.entries(queue).map(([k, v]) => [k, (v as string).trim()]));

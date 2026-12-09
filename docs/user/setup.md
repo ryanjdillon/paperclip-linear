@@ -12,10 +12,10 @@ Create an OAuth application (Linear → Settings → API → OAuth applications)
   `https://<paperclip host>/api/plugins/ryanjdillon.paperclip-linear/webhooks/linear`.
   Paperclip must be reachable from the internet at that address. The plugin
   acts on agent session events and on new comments. Without comment events,
-  people's comments outside the agent session thread do not reach the agents. It acts on an issue event
-  only when the issue's state changed, to close owner items (ADR 0009). It
-  answers other issue events and comment edits at once and does nothing with
-  them.
+  people's comments outside the agent session thread do not reach the
+  agents. It acts on an issue event only when the issue's state changed and
+  `ownerQueue` is set, to close owner items (ADR 0009). It answers other
+  issue events and comment edits at once and does nothing with them.
 - Agents get only the app's token (below). Do not give an agent a Linear API
   key or OAuth token of a person: its comments then come back as that
   person's comments and wake the agent again.
@@ -65,11 +65,11 @@ Then set the paperclip-linear configuration for the company:
 | `states` | Optional Linear workflow state ids: `started`, `inReview`, `done`; linked issues move only to states listed here, and only when the issue is in the team of that state. An issue in another team, sub-teams included, keeps its state and gets only the activity |
 | `closeOnDone` | Whether a finished Paperclip task moves the Linear issue to `states.done` (default false) |
 | `paperclipUrl` | Optional base URL of the Paperclip UI, used in links from Linear (the private tailnet address is fine) |
-| `ownerQueue` | Optional. When set, Paperclip issues that agents assign to a person go to Linear as owner items (below). Leave it out, or empty, to keep this off |
+| `ownerQueue` | Optional. When set, Paperclip issues that agents create and assign to you go to Linear as owner items (below). Leave it out, or empty, to keep this off |
 | `ownerQueue.teamId` | The Linear team id that owner items are created in (required) |
-| `ownerQueue.assigneeLinearUserId` | The owner's Linear user id; owner items are assigned to this user (required) |
+| `ownerQueue.assigneeLinearUserId` | Your Linear user id (required). Owner items are assigned to this user, and only comments by this user wake an agent |
+| `ownerQueue.paperclipUserId` | Your Paperclip user id (required). Only issues assigned to this user are owner items |
 | `ownerQueue.labelId`, `ownerQueue.labelName` | Optional label for owner items, by id or by name (a team label wins over a workspace label); give one, not both |
-| `ownerQueue.paperclipUserId` | Optional. The owner's Paperclip user id; when set, only issues assigned to this user are owner items. Otherwise an issue assigned to any person is one |
 
 Saving the configuration records which company the Linear workspace belongs
 to. A delivery whose signature does not match, that is more than a minute
@@ -91,10 +91,14 @@ Example:
 ```
 
 The plugin needs the `agents.invoke` capability for owner items; approve it
-when Paperclip asks after the upgrade. In `observe` mode it only logs the
-owner items it would create. When you turn it on in `act` mode, the
-reconcile job creates the Linear issues of the open owner items, at most 50
-in each 5-minute run. ADR 0009 has the details.
+when Paperclip asks after the upgrade. The capability can start any company
+agent with any prompt. The plugin uses it only to wake the agent that
+created an owner item, after your comment, with a fixed prompt. Owner items
+copy agent-written descriptions to Linear: do not turn the queue on for a
+company whose agents put secrets in issue descriptions. In `observe` mode
+it only logs the owner items it would create. When you turn it on in `act`
+mode, the reconcile job creates the Linear issues of the open owner items,
+at most 50 in each 5-minute run. ADR 0009 has the details.
 
 ## Agents in Linear
 
