@@ -265,9 +265,13 @@ async function createMirror(
       createdAt: new Date(now).toISOString(),
     };
     await ctx.state.set(ownerMirrorKey(issue.id), mirror);
-    await ctx.state.set(ownerLinearKey(mirror.linearIssueId), { companyId, paperclipIssueId: issue.id } satisfies OwnerLinearLink);
-    await editIndex(ctx, companyId, (ids) => (ids.includes(issue.id) ? ids : [...ids, issue.id]));
   }
+  // Write the reverse link and the open-list entry also for a reused record:
+  // a record that a race brought back can lack them, and then the owner's
+  // comments and closes would find no Paperclip issue. Both writes are
+  // idempotent.
+  await ctx.state.set(ownerLinearKey(mirror.linearIssueId), { companyId, paperclipIssueId: issue.id } satisfies OwnerLinearLink);
+  await editIndex(ctx, companyId, (ids) => (ids.includes(issue.id) ? ids : [...ids, issue.id]));
   const labelId = await ownerLabelId(ctx, linear, queue);
   let ref: LinearIssueRef;
   try {
@@ -430,6 +434,7 @@ export async function reconcileOwnerQueue(deps: OwnerDeps, now: number): Promise
         } catch (error) {
           report.errors++;
           ctx.logger.error("Owner queue sync failed for an issue", { companyId, issueId: issue.id, error: String(error) });
+          if (rateLimited(error)) return stopForRateLimit(ctx, companyId, report);
         }
       }
       if (issues.length < OWNER_PAGE) break;
@@ -470,8 +475,19 @@ export async function reconcileOwnerQueue(deps: OwnerDeps, now: number): Promise
     } catch (error) {
       report.errors++;
       ctx.logger.error("Owner queue check failed for an owner item", { companyId, issueId: mirror.paperclipIssueId, error: String(error) });
+      if (rateLimited(error)) return stopForRateLimit(ctx, companyId, report);
     }
   }
+  return report;
+}
+
+function rateLimited(error: unknown): boolean {
+  return error instanceof LinearError && error.rateLimited;
+}
+
+/** Linear refused a call for its rate limit: more calls in this run would be refused too. */
+function stopForRateLimit(ctx: PluginContext, companyId: string, report: OwnerReport): OwnerReport {
+  ctx.logger.warn("Linear rate limit; the owner queue stops this run for the company", { companyId });
   return report;
 }
 
@@ -485,11 +501,20 @@ export async function resetOwnerBackoff(ctx: PluginContext, companyId: string): 
   const ids = ((await ctx.state.get(ownerIndexKey(companyId))) as string[] | null) ?? [];
   let reset = 0;
   for (const id of ids) {
-    const mirror = (await ctx.state.get(ownerMirrorKey(id))) as OwnerMirror | null;
-    if (mirror?.status !== "pending" || (mirror.attempts === undefined && mirror.retryAfter === undefined)) continue;
-    const { attempts: _a, retryAfter: _r, ...rest } = mirror;
-    await ctx.state.set(ownerMirrorKey(id), rest satisfies OwnerMirror);
-    reset++;
+    // Claim the issue as a sync does, so a sync cannot drop the record
+    // between this read and this write. An issue in a sync now is skipped;
+    // that sync writes the record itself.
+    if (inSync.has(id)) continue;
+    inSync.add(id);
+    try {
+      const mirror = (await ctx.state.get(ownerMirrorKey(id))) as OwnerMirror | null;
+      if (mirror?.status !== "pending" || (mirror.attempts === undefined && mirror.retryAfter === undefined)) continue;
+      const { attempts: _a, retryAfter: _r, ...rest } = mirror;
+      await ctx.state.set(ownerMirrorKey(id), rest satisfies OwnerMirror);
+      reset++;
+    } finally {
+      inSync.delete(id);
+    }
   }
   return reset;
 }
