@@ -154,7 +154,9 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
 - **Agents in Linear.** Agents use Paperclip's built-in Linear connection,
   authenticated with a client-credentials token of the same Linear app, so
   their writes also appear as the app (ADR 0007). A scheduled job rotates the
-  token before its 30 days run out.
+  token before its 30 days run out. Every token for the app, the plugin's
+  and the agents', must ask for exactly `APP_SCOPES`: a token with another
+  scope set drops `app:assignable` in the whole workspace (DIL-864).
 
 ## Data (plugin database namespace)
 
