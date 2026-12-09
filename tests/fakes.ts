@@ -1,4 +1,5 @@
 import { expect } from "vitest";
+import type { Issue } from "@paperclipai/plugin-sdk";
 import type { LinearConfig } from "../src/config.js";
 import { AppTokenSource, LinearApi, LINEAR_GRAPHQL_URL, LINEAR_TOKEN_URL, type Fetch } from "../src/linear/api.js";
 
@@ -83,6 +84,44 @@ export function humanComment(id = "lin-comment-1", extra: Partial<FakeComment> =
   };
 }
 
+/** An owner item the fake Linear created; a state move to `st-<type>` sets its state type. */
+export interface FakeOwnerIssue {
+  id: string;
+  identifier: string;
+  url: string;
+  stateType: string;
+}
+
+/**
+ * A Paperclip issue as the host returns it, open and assigned to the owner,
+ * created by an agent. Seed it with `harness.seed({ issues: [...] })`.
+ */
+export function ownerIssue(id: string, extra: Partial<Issue> = {}): Issue {
+  const now = new Date("2026-12-09T08:00:00Z");
+  return {
+    id,
+    companyId,
+    projectId: null,
+    goalId: null,
+    parentId: null,
+    title: "Approve the Q1 budget",
+    description: "Pick option A or B.",
+    status: "todo",
+    priority: "medium",
+    assigneeAgentId: null,
+    assigneeUserId: "user-owner",
+    createdByAgentId: "agent-ceo",
+    createdByUserId: null,
+    identifier: "PCL-102",
+    originKind: "manual",
+    originId: null,
+    hiddenAt: null,
+    createdAt: now,
+    updatedAt: now,
+    ...extra,
+  } as Issue;
+}
+
 /**
  * A fake Linear: mints tokens, answers the issue query, records every write.
  * The issue is in `stateTeamId` unless `teamId` says otherwise; null gives no team.
@@ -98,6 +137,11 @@ export function fakeLinear(
   const stateMoves: Array<{ id: string; stateId: string }> = [];
   const teamQueries: Array<{ issue: string; state: string }> = [];
   const commentQueries: string[] = [];
+  const ownerIssues = new Map<string, FakeOwnerIssue>();
+  const createInputs: Array<Record<string, unknown>> = [];
+  const createdComments: Array<{ issueId: string; body: string }> = [];
+  /** Set to make the next issue create fail after Linear stored the issue, as a lost answer does. */
+  const faults = { loseCreateAnswer: false };
   let tokens = 0;
   const fetch: Fetch = async (url, init) => {
     if (url === LINEAR_TOKEN_URL) {
@@ -108,9 +152,46 @@ export function fakeLinear(
     expect(url).toBe(LINEAR_GRAPHQL_URL);
     const { query, variables } = JSON.parse(init.body) as {
       query: string;
-      variables: { id?: string; issue?: string; state?: string; input?: { content?: { type: string; body: string }; addedExternalUrls?: typeof urls; stateId?: string } };
+      variables: {
+        id?: string;
+        ids?: string[];
+        issue?: string;
+        state?: string;
+        team?: string;
+        type?: string;
+        name?: string;
+        input?: { content?: { type: string; body: string }; addedExternalUrls?: typeof urls; stateId?: string; id?: string; teamId?: string; issueId?: string; body?: string };
+      };
     };
     const ok = (data: unknown) => ({ status: 200, ok: true, json: async () => ({ data }) });
+    const failed = (message: string) => ({ status: 200, ok: true, json: async () => ({ errors: [{ message }] }) });
+    const ref = (i: FakeOwnerIssue) => ({ id: i.id, identifier: i.identifier, url: i.url, state: { type: i.stateType } });
+    if (query.includes("CreateOwnerIssue")) {
+      const input = variables.input!;
+      createInputs.push(input);
+      if (ownerIssues.has(input.id!)) return failed("Entity already exists");
+      const issue = { id: input.id!, identifier: `OWN-${ownerIssues.size + 1}`, url: `https://linear.app/x/issue/OWN-${ownerIssues.size + 1}`, stateType: "backlog" };
+      ownerIssues.set(issue.id, issue);
+      if (faults.loseCreateAnswer) {
+        faults.loseCreateAnswer = false;
+        return { status: 502, ok: false, json: async () => ({}) };
+      }
+      return ok({ issueCreate: { success: true, issue: ref(issue) } });
+    }
+    if (query.includes("OwnerIssues")) {
+      return ok({ issues: { nodes: variables.ids!.filter((id) => ownerIssues.has(id)).map((id) => ref(ownerIssues.get(id)!)) } });
+    }
+    if (query.includes("TeamStates")) {
+      return ok({ workflowStates: { nodes: [{ id: `st-${variables.type}-late`, position: 2 }, { id: `st-${variables.type}`, position: 1 }] } });
+    }
+    if (query.includes("LabelByName")) {
+      const nodes = variables.name === "owner-question" ? [{ id: "label-workspace", team: null }, { id: "label-team", team: { id: stateTeamId } }] : [];
+      return ok({ issueLabels: { nodes } });
+    }
+    if (query.includes("commentCreate")) {
+      createdComments.push({ issueId: variables.input!.issueId!, body: variables.input!.body! });
+      return ok({ commentCreate: { success: true } });
+    }
     if (query.includes("AppAgentSessions")) {
       // The fields recovery reads, so a renamed field fails a test.
       for (const field of ["viewer { id }", "orderBy: createdAt", "createdAt", "status", "dismissedAt", "appUser { id }", "creator { id }", "state { type }", "delegate { id }"]) {
@@ -128,6 +209,8 @@ export function fakeLinear(
     }
     if (query.includes("issueUpdate")) {
       stateMoves.push({ id: variables.id!, stateId: variables.input!.stateId! });
+      const moved = ownerIssues.get(variables.id!);
+      if (moved) moved.stateType = variables.input!.stateId!.replace(/^st-/, "");
       return ok({ issueUpdate: { success: true } });
     }
     if (query.includes("StateTeams")) {
@@ -167,6 +250,10 @@ export function fakeLinear(
     stateMoves,
     teamQueries,
     commentQueries,
+    ownerIssues,
+    createInputs,
+    createdComments,
+    faults,
     tokenCount: () => tokens,
     api: new LinearApi(fetch, new AppTokenSource(fetch, "client-1", "secret")),
   };

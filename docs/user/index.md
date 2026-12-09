@@ -47,6 +47,27 @@ person's comment and wakes the agent again.
 
 In `observe` mode nothing is added.
 
+## Owner items
+
+When `ownerQueue` is set ([setup](setup.md#owner-queue)), a Paperclip issue
+that an agent assigns to you appears in Linear: a decision, a proposal, a
+funding call, or a report. Company agents cannot write to Linear, so the
+plugin does it for them (ADR 0009).
+
+- The Linear issue is in the configured team, assigned to you, with the
+  configured label. Its title starts with the Paperclip identifier, for
+  example `PCL-102: Approve the Q1 budget`. Its description is the Paperclip
+  description and a link to the Paperclip issue.
+- Complete or cancel the Linear issue, and the Paperclip issue becomes
+  `done` or `cancelled`. When the Paperclip issue is done or cancelled, the
+  Linear issue moves to the team's completed or canceled state.
+- If the Paperclip issue goes back to an agent, the Linear issue stays open,
+  and the plugin comments once that it no longer waits for you. Close it if
+  you do not need it.
+- Issues that came from Linear, issues assigned to an agent, and closed
+  issues are not owner items. Later edits of the Paperclip title or
+  description, and agents' Paperclip comments, do not go to Linear.
+
 ## Routing
 
 The plugin picks the Paperclip project and lead agent for an issue in this
@@ -72,6 +93,7 @@ The lead agent may delegate further inside Paperclip.
 | An agent links a pull request in a comment | The link is attached to the agent session |
 | The task moves to review | The issue moves to the review state if configured |
 | The task is done | A "finished" response; the issue moves to done only if `closeOnDone` is on |
+| An agent assigns an issue to you (with `ownerQueue`) | A new Linear issue assigned to you; see [Owner items](#owner-items) |
 
 Linear keeps title, description, project, priority, and labels. The plugin
 changes an issue's workflow state only to the states you configure. A state

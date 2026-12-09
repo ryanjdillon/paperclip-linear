@@ -30,7 +30,7 @@ const manifest: PaperclipPluginManifestV1 = {
     {
       jobKey: "reconcile",
       displayName: "Reconcile with Linear",
-      description: "Replays missed reports, cancels tasks whose Linear issue was canceled, keeps sessions alive",
+      description: "Replays missed reports, cancels tasks whose Linear issue was canceled, keeps sessions alive, syncs owner items",
       schedule: "*/5 * * * *",
     },
   ],

@@ -26,6 +26,28 @@ export interface LinearConfig {
   closeOnDone: boolean;
   /** Base URL of the Paperclip UI, for links back from Linear; optional. */
   paperclipUrl?: string;
+  /**
+   * Mirror Paperclip issues assigned to the owner into Linear (ADR 0009).
+   * Absent means off, so a config without it behaves as before.
+   */
+  ownerQueue?: OwnerQueueConfig;
+}
+
+/** Where owner items go in Linear, and who the owner is on each side. */
+export interface OwnerQueueConfig {
+  /** The Linear team the owner items are created in. */
+  teamId: string;
+  /** The owner's Linear user id; each owner item is assigned to this user. */
+  assigneeLinearUserId: string;
+  /** A Linear label id to put on each owner item; optional. */
+  labelId?: string;
+  /** A Linear label name, found in the team or the workspace; use it or labelId, not both. */
+  labelName?: string;
+  /**
+   * The owner's Paperclip user id. When set, only issues assigned to this
+   * user are owner items; otherwise an issue assigned to any person is one.
+   */
+  paperclipUserId?: string;
 }
 
 /**
@@ -62,6 +84,19 @@ export const configSchema = {
     },
     closeOnDone: { type: "boolean", default: false, title: "Move to done when the Paperclip task is done" },
     paperclipUrl: { type: "string", title: "Paperclip URL for links from Linear", format: "uri" },
+    ownerQueue: {
+      type: "object",
+      title: "Owner queue",
+      description: "Mirror Paperclip issues assigned to the owner into Linear; leave empty to turn off",
+      required: ["teamId", "assigneeLinearUserId"],
+      properties: {
+        teamId: { type: "string", title: "Linear team id for owner items" },
+        assigneeLinearUserId: { type: "string", title: "The owner's Linear user id" },
+        labelId: { type: "string", title: "Linear label id for owner items" },
+        labelName: { type: "string", title: "Linear label name for owner items (or labelId)" },
+        paperclipUserId: { type: "string", title: "The owner's Paperclip user id (any person when empty)" },
+      },
+    },
     routing: {
       type: "object",
       title: "Routing",
@@ -126,6 +161,7 @@ export function parseConfig(raw: Record<string, unknown>): { config: LinearConfi
   if (paperclipUrl !== undefined && (typeof paperclipUrl !== "string" || !/^https?:\/\//.test(paperclipUrl))) {
     problems.push("paperclipUrl must be an http(s) URL");
   }
+  const ownerQueue = parseOwnerQueue(raw.ownerQueue, problems);
   if (problems.length > 0) return { problems };
   return {
     config: {
@@ -138,8 +174,37 @@ export function parseConfig(raw: Record<string, unknown>): { config: LinearConfi
       states: states as LinearConfig["states"],
       closeOnDone: closeOnDone as boolean,
       ...(typeof paperclipUrl === "string" ? { paperclipUrl } : {}),
+      ...(ownerQueue ? { ownerQueue } : {}),
     },
   };
+}
+
+const OWNER_QUEUE_KEYS = ["teamId", "assigneeLinearUserId", "labelId", "labelName", "paperclipUserId"];
+
+/**
+ * Parse `ownerQueue`. An absent value or an empty object turns the owner
+ * queue off: the operator form can save an empty object for an empty section.
+ */
+function parseOwnerQueue(value: unknown, problems: string[]): OwnerQueueConfig | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    problems.push("ownerQueue must be an object");
+    return undefined;
+  }
+  const entries = Object.entries(value as Record<string, unknown>).filter(([, v]) => v !== undefined && v !== "");
+  if (entries.length === 0) return undefined;
+  const queue = Object.fromEntries(entries);
+  const before = problems.length;
+  for (const key of Object.keys(queue)) {
+    if (!OWNER_QUEUE_KEYS.includes(key)) problems.push(`ownerQueue.${key} is not a known field`);
+    else if (typeof queue[key] !== "string" || queue[key].trim() === "") problems.push(`ownerQueue.${key} must be a non-empty string`);
+  }
+  if (queue.teamId === undefined) problems.push("ownerQueue.teamId is required");
+  if (queue.assigneeLinearUserId === undefined) problems.push("ownerQueue.assigneeLinearUserId is required");
+  if (queue.labelId !== undefined && queue.labelName !== undefined) problems.push("ownerQueue needs labelId or labelName, not both");
+  if (problems.length > before) return undefined;
+  const trimmed = Object.fromEntries(Object.entries(queue).map(([k, v]) => [k, (v as string).trim()]));
+  return trimmed as unknown as OwnerQueueConfig;
 }
 
 /** Instance state key mapping a Linear workspace to the Paperclip company configured for it. */

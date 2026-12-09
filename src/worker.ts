@@ -1,8 +1,9 @@
-import { definePlugin, runWorker, type PluginContext, type PluginWebhookInput } from "@paperclipai/plugin-sdk";
+import { definePlugin, runWorker, type PluginContext, type PluginEvent, type PluginWebhookInput } from "@paperclipai/plugin-sdk";
 import { organizationKey, parseConfig, type LinearConfig } from "./config.js";
 import { HANDLED_COMMENT_ACTIONS, handleCommentEvent, type CommentPayload } from "./comments.js";
 import { HANDLED_SESSION_ACTIONS, handleAgentSessionEvent, type AgentSessionPayload } from "./intake.js";
 import { AppTokenSource, LinearApi, type Fetch } from "./linear/api.js";
+import { handleOwnerIssueEvent, OWNER_EVENTS, reconcileOwnerQueue, syncOwnerItem, type OwnerIssuePayload } from "./owner-queue.js";
 import { COMPANIES_KEY, RECONCILE_JOB, reconcileCompany } from "./reconcile.js";
 import { handleStatusEvent, STATUS_EVENTS } from "./status.js";
 import { checkDelivery, firstDelivery } from "./linear/webhook.js";
@@ -57,11 +58,18 @@ function hostFetch(context: PluginContext): Fetch {
  * type and actions here, or the webhook never gives it a delivery.
  */
 export function isHandledDelivery(body: unknown): boolean {
-  const { type, action } = (body ?? {}) as { type?: unknown; action?: unknown };
+  const { type, action, updatedFrom } = (body ?? {}) as { type?: unknown; action?: unknown; updatedFrom?: unknown };
   if (typeof action !== "string") return false;
   if (type === "AgentSessionEvent") return HANDLED_SESSION_ACTIONS.includes(action);
   if (type === "Comment") return HANDLED_COMMENT_ACTIONS.includes(action);
+  // Only a state change can close an owner item (ADR 0009). Most issue
+  // updates change other fields and are answered at once.
+  if (type === "Issue") return action === "update" && isStateChange(updatedFrom);
   return false;
+}
+
+function isStateChange(updatedFrom: unknown): boolean {
+  return typeof updatedFrom === "object" && updatedFrom !== null && "stateId" in updatedFrom;
 }
 
 /**
@@ -125,9 +133,13 @@ export async function handleLinearWebhook(
   try {
     const linear = await linearFor(context, companyId, parsed.config, fetch);
     const deps = { ctx: context, linear, companyId, config: parsed.config };
-    if ((input.parsedBody as { type?: unknown }).type === "Comment") {
+    const type = (input.parsedBody as { type?: unknown }).type;
+    if (type === "Comment") {
       const outcome = await handleCommentEvent(deps, input.parsedBody as CommentPayload);
       context.logger.info("Handled a Linear comment", { companyId, outcome });
+    } else if (type === "Issue") {
+      const outcome = await handleOwnerIssueEvent(deps, input.parsedBody as OwnerIssuePayload);
+      context.logger.info("Handled a Linear issue state change", { companyId, outcome });
     } else {
       const outcome = await handleAgentSessionEvent(deps, input.parsedBody as AgentSessionPayload);
       context.logger.info("Handled a Linear agent session event", { companyId, outcome });
@@ -151,9 +163,36 @@ export async function runReconcile(context: PluginContext, now: number, fetch: F
       const linear = await linearFor(context, companyId, parsed.config, fetch);
       const report = await reconcileCompany(context, linear, companyId, parsed.config, now);
       context.logger.info("Reconciled with Linear", { companyId, mode: parsed.config.mode, ...report });
+      if (parsed.config.ownerQueue) {
+        const owner = await reconcileOwnerQueue({ ctx: context, linear, companyId, config: parsed.config }, now);
+        context.logger.info("Reconciled the owner queue", { companyId, mode: parsed.config.mode, ...owner });
+      }
     } catch (error) {
       context.logger.error("Reconcile failed for a company", { companyId, error: String(error) });
     }
+  }
+}
+
+/**
+ * Sync the owner item of one Paperclip issue event (ADR 0009). The handler
+ * reads the issue again, so it does not depend on the event payload's
+ * fields. A company without `ownerQueue` costs one config read.
+ */
+export async function handleOwnerEvent(context: PluginContext, event: PluginEvent, fetch: Fetch): Promise<void> {
+  try {
+    if (!event.entityId) return;
+    const parsed = parseConfig(await context.config.get(event.companyId));
+    if ("problems" in parsed || !parsed.config.ownerQueue) return;
+    const issue = await context.issues.get(event.entityId, event.companyId);
+    if (!issue) return;
+    const linear = await linearFor(context, event.companyId, parsed.config, fetch);
+    const outcome = await syncOwnerItem({ ctx: context, linear, companyId: event.companyId, config: parsed.config }, issue);
+    if (outcome !== "not_owner_item" && outcome !== "unchanged") {
+      context.logger.info("Synced an owner item", { eventType: event.eventType, issueId: issue.id, outcome });
+    }
+  } catch (error) {
+    // Events arrive at most once; the reconcile job repairs gaps.
+    context.logger.error("Failed to sync an owner item", { eventType: event.eventType, error: String(error) });
   }
 }
 
@@ -180,6 +219,9 @@ const plugin = definePlugin({
           context.logger.error("Failed to report a Paperclip event to Linear", { eventType, error: String(error) });
         }
       });
+    }
+    for (const eventType of OWNER_EVENTS) {
+      context.events.on(eventType, (event) => handleOwnerEvent(context, event, hostFetch(context)));
     }
   },
 
