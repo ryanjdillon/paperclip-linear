@@ -8,7 +8,8 @@ import { moveIssue } from "./status.js";
 /**
  * Owner queue (ADR 0009): Paperclip issues that agents assign to the owner
  * get a Linear issue, because the owner works in Linear and agents cannot
- * write there. A close on one side closes the other.
+ * write there. Comments come back through the comment import (ADR 0008), and
+ * a close on one side closes the other.
  */
 
 /** Paperclip events that can make an issue an owner item, or change one. */
@@ -416,7 +417,7 @@ export async function ownerItemFor(
 export function ownerItemDescription(issue: Pick<Issue, "id" | "identifier" | "description">, paperclipUrl?: string): string {
   const name = issue.identifier ?? issue.id;
   const link = paperclipUrl ? `[${name}](${paperclipUrl.replace(/\/$/, "")}/issues/${issue.id})` : name;
-  const footer = `From Paperclip: ${link}.`;
+  const footer = `From Paperclip: ${link}. A comment here goes to the Paperclip issue and wakes the agent that created it.`;
   const body = (issue.description ?? "").trim();
   return body ? `${body}\n\n---\n\n${footer}` : footer;
 }

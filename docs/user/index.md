@@ -58,6 +58,9 @@ plugin does it for them (ADR 0009).
   configured label. Its title starts with the Paperclip identifier, for
   example `PCL-102: Approve the Q1 budget`. Its description is the Paperclip
   description and a link to the Paperclip issue.
+- Comment on the Linear issue to answer. Your comment goes to the Paperclip
+  issue, and the agent that created the issue is woken. The comment wake
+  limit applies (6 an hour for each issue).
 - Complete or cancel the Linear issue, and the Paperclip issue becomes
   `done` or `cancelled`. When the Paperclip issue is done or cancelled, the
   Linear issue moves to the team's completed or canceled state.

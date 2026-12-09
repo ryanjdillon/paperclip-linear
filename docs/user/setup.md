@@ -90,7 +90,8 @@ Example:
 }
 ```
 
-In `observe` mode it only logs the
+The plugin needs the `agents.invoke` capability for owner items; approve it
+when Paperclip asks after the upgrade. In `observe` mode it only logs the
 owner items it would create. When you turn it on in `act` mode, the
 reconcile job creates the Linear issues of the open owner items, at most 50
 in each 5-minute run. ADR 0009 has the details.

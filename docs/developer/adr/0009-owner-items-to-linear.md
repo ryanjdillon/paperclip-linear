@@ -48,6 +48,15 @@ issue by that id and links it, with no second create. Two workers that create
 at the same time send the same id, so Linear keeps one issue. In one worker,
 an event and the job do not sync the same issue at the same time.
 
+**Answers in.** A person's comment on the Linear issue goes to the Paperclip
+issue through the comment import (ADR 0008). The import finds the Paperclip
+issue from the Linear issue id in plugin state. The comment names the author
+as the owner or as another member or guest. The Paperclip issue is assigned
+to the owner, so the host has no agent to wake for the issue. The plugin
+invokes the agent that created the issue (`createdByAgentId`) with a prompt
+that names the issue. The loop guard of ADR 0008 applies. The plugin's own
+Linear comments are by the app, and the import skips them.
+
 **Close both ways.** When the Paperclip issue is done or cancelled, the
 plugin moves the Linear issue to the team's first `completed` or `canceled`
 state. When the owner completes or cancels the Linear issue, the plugin sets
@@ -71,11 +80,15 @@ a new comment. Closing the Linear issue then is the owner's choice.
   through approved tool profiles; the company agents do not have it.
 - **Search Linear for a marker before each create.** Linear's search is not
   immediate. A caller-chosen id is exact.
+- **Reassign the Paperclip issue to the creating agent on each answer.** It
+  changes who owns the issue in Paperclip. The owner may want to answer more
+  than once.
 
 ## Consequences
 
 - AGENTS.md and the design doc keep "Linear owns which work exists" for all
   other work.
+- The plugin needs the `agents.invoke` capability.
 - Paperclip comments by agents on an owner item do not go to Linear. The
   owner sees the description and the plugin's notes only.
 - A Paperclip issue that is opened again after a close keeps its closed

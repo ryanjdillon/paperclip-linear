@@ -2,6 +2,7 @@ import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
 import type { LinearConfig } from "./config.js";
 import { ORIGIN_KIND, sessionKey, taskKey, type SessionLink } from "./intake.js";
 import type { LinearApi } from "./linear/api.js";
+import { ownerItemFor, type OwnerMirror } from "./owner-queue.js";
 
 /** The Comment actions the import acts on; the webhook ignores updates and removals. */
 export const HANDLED_COMMENT_ACTIONS: readonly string[] = ["create"];
@@ -54,10 +55,12 @@ const inImport = new Set<string>();
 
 /**
  * Import a person's comment on a linked Linear issue as a comment on the
- * linked Paperclip task, and wake the task's agent (DIL-990, ADR 0008).
+ * linked Paperclip task, and wake the task's agent (DIL-990, ADR 0008). An
+ * owner item's Linear issue (ADR 0009) is linked too: the comment goes to its
+ * Paperclip issue and wakes the agent that created that issue.
  *
  * The import skips these comments:
- * - on an issue with no routed Paperclip task;
+ * - on an issue with no routed Paperclip task and no owner item;
  * - already imported (the Linear comment id is recorded);
  * - written by this app: the plugin's activities and the agents' Linear
  *   writes both come from Paperclip already;
@@ -82,9 +85,9 @@ export async function handleCommentEvent(
 
   // Find the link before a call to Linear: most comments are on issues that
   // are not linked.
-  const linked = await linkedTask(ctx, companyId, issueId);
+  const linked = (await linkedTask(ctx, companyId, issueId)) ?? (await ownerItemFor(ctx, companyId, issueId));
   if (!linked) return "unlinked";
-  const { task, link } = linked;
+  const { task } = linked;
   // Claim the comment before the next await, as intake claims a session, so
   // two deliveries of one comment at the same time import it once.
   if (inImport.has(commentId)) return "duplicate_comment";
@@ -105,12 +108,7 @@ export async function handleCommentEvent(
     const record = { taskId: task.id, at: new Date(now).toISOString() };
     await ctx.state.set(commentKey(commentId), record);
     const author = comment.author;
-    const role =
-      author.id === link.delegatedBy
-        ? "delegated this issue"
-        : author.guest
-          ? "workspace guest, not the delegator"
-          : "workspace member, not the delegator";
+    const role = "link" in linked ? delegatedRole(author, linked.link) : ownerRole(author, config);
     const body = `${author.name} (${role}; linear:${author.id}) commented in Linear (${comment.url}):\n\n${comment.body}`;
     let created;
     try {
@@ -125,9 +123,78 @@ export async function handleCommentEvent(
       return "failed";
     }
     await ctx.state.set(commentKey(commentId), { ...record, paperclipCommentId: created.id });
-    return (await wakeForComment(ctx, companyId, task, commentId, now)) ? "imported" : "imported_no_wake";
+    const woken =
+      "link" in linked
+        ? await wakeForComment(ctx, companyId, task, commentId, now)
+        : await wakeOwnerItemAgent(ctx, companyId, task, linked.mirror, commentId, comment.body, now);
+    return woken ? "imported" : "imported_no_wake";
   } finally {
     inImport.delete(commentId);
+  }
+}
+
+/** The author's role on a delegated issue. */
+function delegatedRole(author: { id: string; guest: boolean }, link: SessionLink): string {
+  if (author.id === link.delegatedBy) return "delegated this issue";
+  return author.guest ? "workspace guest, not the delegator" : "workspace member, not the delegator";
+}
+
+/** The author's role on an owner item: the owner, or someone else. */
+function ownerRole(author: { id: string; guest: boolean }, config: LinearConfig): string {
+  if (author.id === config.ownerQueue?.assigneeLinearUserId) return "the owner";
+  return author.guest ? "workspace guest, not the owner" : "workspace member, not the owner";
+}
+
+/**
+ * The loop guard: false when the task had `COMMENT_WAKES_PER_HOUR` comment
+ * wakes in the last hour; otherwise it records this wake and returns true.
+ */
+async function takeWake(ctx: PluginContext, task: Issue, meta: Record<string, unknown>, now: number): Promise<boolean> {
+  const wakes = (((await ctx.state.get(commentWakesKey(task.id))) as number[] | null) ?? []).filter((t) => now - t < HOUR_MS);
+  if (wakes.length >= COMMENT_WAKES_PER_HOUR) {
+    ctx.logger.warn("Linear comments woke this task too often in the last hour; added the comment without a wake", {
+      ...meta,
+      limit: COMMENT_WAKES_PER_HOUR,
+    });
+    return false;
+  }
+  await ctx.state.set(commentWakesKey(task.id), [...wakes, now]);
+  return true;
+}
+
+/**
+ * Wake the agent that created an owner item. The issue is assigned to the
+ * owner, so the host has no agent to wake for the issue (`requestWakeup`
+ * needs an assigned agent). The plugin invokes the creating agent instead,
+ * with a prompt that names the issue. A closed issue, or one that no agent
+ * created, gets the comment and no wake.
+ */
+async function wakeOwnerItemAgent(
+  ctx: PluginContext,
+  companyId: string,
+  task: Issue,
+  mirror: OwnerMirror,
+  commentId: string,
+  body: string,
+  now: number,
+): Promise<boolean> {
+  const agentId = task.createdByAgentId;
+  const meta = { commentId, taskId: task.id, status: task.status, agentId };
+  if (task.status === "done" || task.status === "cancelled" || !agentId) {
+    ctx.logger.info("Added a Linear comment to an owner item without a wake", meta);
+    return false;
+  }
+  if (!(await takeWake(ctx, task, meta, now))) return false;
+  const name = task.identifier ?? task.id;
+  try {
+    await ctx.agents.invoke(agentId, companyId, {
+      reason: "Owner answered in Linear",
+      prompt: `The owner commented in Linear (${mirror.identifier ?? mirror.linearIssueId}) on ${name} (issue id ${task.id}), which you assigned to them. The comment is also on ${name}:\n\n${body}`,
+    });
+    return true;
+  } catch (error) {
+    ctx.logger.error("Paperclip refused to wake the agent of an owner item", { ...meta, error: String(error) });
+    return false;
   }
 }
 
@@ -144,15 +211,7 @@ async function wakeForComment(ctx: PluginContext, companyId: string, task: Issue
     ctx.logger.info("Added a Linear comment to a task that is not woken in its status", meta);
     return false;
   }
-  const wakes = (((await ctx.state.get(commentWakesKey(task.id))) as number[] | null) ?? []).filter((t) => now - t < HOUR_MS);
-  if (wakes.length >= COMMENT_WAKES_PER_HOUR) {
-    ctx.logger.warn("Linear comments woke this task too often in the last hour; added the comment without a wake", {
-      ...meta,
-      limit: COMMENT_WAKES_PER_HOUR,
-    });
-    return false;
-  }
-  await ctx.state.set(commentWakesKey(task.id), [...wakes, now]);
+  if (!(await takeWake(ctx, task, meta, now))) return false;
   try {
     const { queued } = await ctx.issues.requestWakeup(task.id, companyId, {
       reason: "Comment in Linear",
