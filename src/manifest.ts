@@ -19,6 +19,7 @@ const manifest: PaperclipPluginManifestV1 = {
     "issue.comments.read",
     "issues.read",
     "issues.update",
+    "agents.invoke",
     "jobs.schedule",
     "plugin.state.read",
     "plugin.state.write",

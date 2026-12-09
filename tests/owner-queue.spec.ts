@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestHarness } from "@paperclipai/plugin-sdk/testing";
 import type { Issue } from "@paperclipai/plugin-sdk";
+import { commentKey, handleCommentEvent } from "../src/comments.js";
 import { parseConfig, type LinearConfig, type OwnerQueueConfig } from "../src/config.js";
 import { ORIGIN_KIND } from "../src/intake.js";
 import manifest from "../src/manifest.js";
@@ -20,7 +21,7 @@ import {
   type OwnerMirror,
 } from "../src/owner-queue.js";
 import { handleOwnerEvent, tokenSources } from "../src/worker.js";
-import { companyId, config, fakeLinear, ownerIssue } from "./fakes.js";
+import { companyId, config, fakeLinear, humanComment, ownerIssue } from "./fakes.js";
 
 const queue: OwnerQueueConfig = { teamId: "team-1", assigneeLinearUserId: "lin-owner", labelName: "owner-question" };
 const ownerConfig = (mode: LinearConfig["mode"] = "act", extra: Partial<OwnerQueueConfig> = {}) =>
@@ -128,7 +129,7 @@ describe("owner queue", () => {
         teamId: "team-1",
         title: "PCL-102: Approve the Q1 budget",
         description:
-          "Pick option A or B.\n\n---\n\nFrom Paperclip: [PCL-102](https://paperclip.example/issues/pc-1).",
+          "Pick option A or B.\n\n---\n\nFrom Paperclip: [PCL-102](https://paperclip.example/issues/pc-1). A comment here goes to the Paperclip issue and wakes the agent that created it.",
         assigneeId: "lin-owner",
         labelIds: ["label-team"],
       },
@@ -308,6 +309,55 @@ describe("owner queue", () => {
     });
   });
 
+  describe("comments from Linear", () => {
+    let linearId: string;
+
+    beforeEach(async () => {
+      await syncOwnerItem(deps, await seeded());
+      linearId = mirrorOf("pc-1").linearIssueId;
+    });
+
+    const commentOn = (id: string, extra = {}) => humanComment(id, { issueId: linearId, ...extra });
+    const delivery = (id: string) => ({ type: "Comment", action: "create", data: { id, issueId: linearId } });
+
+    it("adds the owner's answer to the Paperclip issue and wakes the agent that created it", async () => {
+      linear = fakeLinear({ labels: [], projectId: null }, [], [commentOn("c-1", { user: { id: "lin-owner", name: "Ryan", displayName: "ryan", app: false } })]);
+      const invoke = vi.spyOn(harness.ctx.agents, "invoke").mockResolvedValue({ runId: "run-1" });
+      expect(await handleCommentEvent({ ...deps, linear: linear.api }, delivery("c-1"))).toBe("imported");
+      const comments = await harness.ctx.issues.listComments("pc-1", companyId);
+      expect(comments.map((c) => c.body.split(" commented")[0])).toEqual(["ryan (the owner; linear:lin-owner)"]);
+      expect(invoke).toHaveBeenCalledWith("agent-ceo", companyId, {
+        reason: "Owner answered in Linear",
+        prompt: expect.stringContaining("on PCL-102 (issue id pc-1)"),
+      });
+      expect(harness.getState(commentKey("c-1"))).toMatchObject({ taskId: "pc-1" });
+    });
+
+    it("does not import the plugin's own comments, such as the moved-away note", async () => {
+      linear = fakeLinear({ labels: [], projectId: null }, [], [commentOn("c-own", { user: { id: "app-user-1", name: "paperclip", displayName: "paperclip", app: true } })]);
+      const invoke = vi.spyOn(harness.ctx.agents, "invoke");
+      expect(await handleCommentEvent({ ...deps, linear: linear.api }, delivery("c-own"))).toBe("by_app");
+      expect(await harness.ctx.issues.listComments("pc-1", companyId)).toEqual([]);
+      expect(invoke).not.toHaveBeenCalled();
+    });
+
+    it("adds a comment without a wake when no agent created the issue", async () => {
+      harness.seed({ issues: [ownerIssue("pc-1", { createdByAgentId: null })] });
+      linear = fakeLinear({ labels: [], projectId: null }, [], [commentOn("c-1")]);
+      const invoke = vi.spyOn(harness.ctx.agents, "invoke");
+      expect(await handleCommentEvent({ ...deps, linear: linear.api }, delivery("c-1"))).toBe("imported_no_wake");
+      expect(await harness.ctx.issues.listComments("pc-1", companyId)).toHaveLength(1);
+      expect(invoke).not.toHaveBeenCalled();
+    });
+
+    it("keeps the comment and logs a wake that Paperclip refuses", async () => {
+      linear = fakeLinear({ labels: [], projectId: null }, [], [commentOn("c-1")]);
+      vi.spyOn(harness.ctx.agents, "invoke").mockRejectedValueOnce(new Error("Agent is not invokable in its current state: paused"));
+      expect(await handleCommentEvent({ ...deps, linear: linear.api }, delivery("c-1"))).toBe("imported_no_wake");
+      expect(harness.logs.some((l) => l.message === "Paperclip refused to wake the agent of an owner item")).toBe(true);
+    });
+  });
+
   describe("reconcile", () => {
     it("backfills open owner items only, across pages", async () => {
       const issues = Array.from({ length: OWNER_PAGE + 2 }, (_, i) => ownerIssue(`pc-${i}`, { identifier: `PCL-${i}` }));
@@ -372,7 +422,8 @@ describe("owner queue through the worker", () => {
     expect(harness.logs.find((l) => l.message === "Synced an owner item")?.meta).toMatchObject({ outcome: "created" });
   });
 
-  it("subscribes to issue created and updated events", () => {
+  it("subscribes to issue created and updated events and declares agents.invoke", () => {
     expect(OWNER_EVENTS).toEqual(["issue.created", "issue.updated"]);
+    expect(manifest.capabilities).toContain("agents.invoke");
   });
 });

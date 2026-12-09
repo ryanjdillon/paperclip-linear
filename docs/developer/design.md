@@ -85,8 +85,10 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
   or a second worker cannot make a second issue. `owner-mirror-linear:<Linear
   id>` maps back for comments and webhooks. `owner-mirror-open:<company>`
   lists the owner items that are not closed, because plugin state cannot be
-  listed; edits of that list run one after another in the worker. A close on
-  one side closes the other: the webhook
+  listed; edits of that list run one after another in the worker. A comment
+  on the Linear issue goes through the comment import and invokes the agent
+  that created the Paperclip issue (`agents.invoke`), because the issue's
+  assignee is a person. A close on one side closes the other: the webhook
   takes `Issue` `update` deliveries with `updatedFrom.stateId`. Each close is
   recorded before it is written and marked `applied` after, and each side's
   state is read before the write, so the echo does nothing and a failed close
@@ -203,7 +205,8 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
   plugin's activities and the agents' comments come from Paperclip already.
 - An imported Linear comment id is recorded, and is not imported again.
 - An owner item's Linear id is chosen and recorded before `issueCreate`, and a
-  close is recorded before it is written (ADR 0009).
+  close is recorded before it is written (ADR 0009). The plugin's comments on
+  owner items are by the app, so the comment import skips them.
 - Paperclip writes made by the plugin have `actorType: plugin`, and the event
   handlers ignore them.
 - Every wakeup passes an idempotency key.
