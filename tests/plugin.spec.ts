@@ -93,7 +93,14 @@ describe("Linear webhook handling", () => {
     expect(await handleLinearWebhook(harness.ctx, delivery(body), now)).toBe("duplicate");
   });
 
+  it("ignores an issue state change without a delivery record when the owner queue is off", async () => {
+    const body = { organizationId: orgId, type: "Issue", action: "update", data: { id: "lin-x" }, updatedFrom: { stateId: "st-1" }, webhookTimestamp: now };
+    expect(await handleLinearWebhook(harness.ctx, delivery(body, "d-issue"), now)).toBe("ignored_type");
+    expect(harness.getState({ scopeKind: "instance", stateKey: "linear-delivery:d-issue" })).toBeUndefined();
+  });
+
   it("accepts an issue state change and ignores it when the issue is not an owner item", async () => {
+    harness.setConfig({ ...config, ownerQueue: { teamId: "t", assigneeLinearUserId: "u", paperclipUserId: "p" } });
     const body = { organizationId: orgId, type: "Issue", action: "update", data: { id: "lin-x" }, updatedFrom: { stateId: "st-1" }, webhookTimestamp: now };
     expect(await handleLinearWebhook(harness.ctx, delivery(body), now)).toBe("accepted");
     expect(harness.logs.some((l) => l.message === "Handled a Linear issue state change" && l.meta?.outcome === "unlinked")).toBe(true);

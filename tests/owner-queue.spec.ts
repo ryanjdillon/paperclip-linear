@@ -9,6 +9,7 @@ import {
   clearOwnerCaches,
   handleOwnerIssueEvent,
   isOwnerItem,
+  MAX_CREATE_ATTEMPTS,
   OWNER_CREATE_LIMIT,
   OWNER_EVENTS,
   OWNER_PAGE,
@@ -23,7 +24,14 @@ import {
 import { handleOwnerEvent, tokenSources } from "../src/worker.js";
 import { companyId, config, fakeLinear, humanComment, ownerIssue } from "./fakes.js";
 
-const queue: OwnerQueueConfig = { teamId: "team-1", assigneeLinearUserId: "lin-owner", labelName: "owner-question" };
+const queue: OwnerQueueConfig = {
+  teamId: "team-1",
+  assigneeLinearUserId: "lin-owner",
+  paperclipUserId: "user-owner",
+  labelName: "owner-question",
+};
+/** The owner as a Linear comment author. */
+const ownerUser = { id: "lin-owner", name: "Ryan", displayName: "ryan", app: false };
 const ownerConfig = (mode: LinearConfig["mode"] = "act", extra: Partial<OwnerQueueConfig> = {}) =>
   config(mode, { ownerQueue: { ...queue, ...extra }, paperclipUrl: "https://paperclip.example/" });
 
@@ -35,7 +43,7 @@ function stateChange(linearIssueId: string) {
 describe("owner item eligibility", () => {
   const base = ownerIssue("pc-1");
 
-  it("takes an open issue assigned to a person and no agent", () => {
+  it("takes an open issue that an agent assigned to the owner", () => {
     for (const status of ["backlog", "todo", "in_progress", "in_review", "blocked"] as const) {
       expect(isOwnerItem({ ...base, status }, queue)).toBe(true);
     }
@@ -50,10 +58,9 @@ describe("owner item eligibility", () => {
     expect(isOwnerItem({ ...base, originKind: ORIGIN_KIND }, queue)).toBe(false);
   });
 
-  it("takes only the configured owner's issues when paperclipUserId is set", () => {
-    const owned = { ...queue, paperclipUserId: "user-owner" };
-    expect(isOwnerItem(base, owned)).toBe(true);
-    expect(isOwnerItem({ ...base, assigneeUserId: "user-other" }, owned)).toBe(false);
+  it("skips another person's issues and the owner's own issues", () => {
+    expect(isOwnerItem({ ...base, assigneeUserId: "user-other" }, queue)).toBe(false);
+    expect(isOwnerItem({ ...base, createdByAgentId: null }, queue)).toBe(false);
   });
 });
 
@@ -72,9 +79,15 @@ describe("owner queue config", () => {
     }
   });
 
-  it("accepts a team, the owner, and a label", () => {
-    const result = parseConfig({ ...required, ownerQueue: { teamId: " team-1 ", assigneeLinearUserId: "lin-owner", labelName: "owner-question" } });
-    expect(result).toEqual({ config: expect.objectContaining({ ownerQueue: { teamId: "team-1", assigneeLinearUserId: "lin-owner", labelName: "owner-question" } }) });
+  it("accepts a team, the owner on both sides, and a label", () => {
+    const ownerQueue = { teamId: " team-1 ", assigneeLinearUserId: "lin-owner", paperclipUserId: "user-owner", labelName: "owner-question" };
+    expect(parseConfig({ ...required, ownerQueue })).toEqual({ config: expect.objectContaining({ ownerQueue: { ...ownerQueue, teamId: "team-1" } }) });
+  });
+
+  it("needs the owner's Paperclip user id", () => {
+    expect(parseConfig({ ...required, ownerQueue: { teamId: "team-1", assigneeLinearUserId: "lin-owner" } })).toEqual({
+      problems: ["ownerQueue.paperclipUserId is required"],
+    });
   });
 
   it("reports what is missing or wrong", () => {
@@ -129,7 +142,7 @@ describe("owner queue", () => {
         teamId: "team-1",
         title: "PCL-102: Approve the Q1 budget",
         description:
-          "Pick option A or B.\n\n---\n\nFrom Paperclip: [PCL-102](https://paperclip.example/issues/pc-1). A comment here goes to the Paperclip issue and wakes the agent that created it.",
+          "Pick option A or B.\n\n---\n\nFrom Paperclip: [PCL-102](https://paperclip.example/issues/pc-1). Your comment here goes to the Paperclip issue and wakes the agent that asked.",
         assigneeId: "lin-owner",
         labelIds: ["label-team"],
       },
@@ -307,6 +320,43 @@ describe("owner queue", () => {
       expect(await syncOwnerItem(deps, back)).toBe("back_with_owner");
       expect(linear.createInputs).toHaveLength(1);
     });
+
+    it("says nothing when the issue goes to another person", async () => {
+      const toOther = await harness.ctx.issues.update("pc-1", { assigneeUserId: "user-other" }, companyId);
+      expect(await syncOwnerItem(deps, toOther)).toBe("unchanged");
+      expect(linear.createdComments).toEqual([]);
+    });
+
+    it("takes an issue opened again after a close off the open list", async () => {
+      await syncOwnerItem(deps, await harness.ctx.issues.update("pc-1", { status: "done" }, companyId));
+      await harness.ctx.state.set(ownerIndexKey(companyId), ["pc-1"]);
+      const reopened = await harness.ctx.issues.update("pc-1", { status: "todo" }, companyId);
+      expect(await syncOwnerItem(deps, reopened)).toBe("unchanged");
+      expect(harness.getState(ownerIndexKey(companyId))).toEqual([]);
+      expect(linear.createInputs).toHaveLength(1);
+    });
+
+    it("forgets a Paperclip close whose Linear move failed when the issue is opened again", async () => {
+      vi.spyOn(linear.api, "setIssueState").mockRejectedValueOnce(new Error("Linear is down"));
+      await expect(syncOwnerItem(deps, await harness.ctx.issues.update("pc-1", { status: "done" }, companyId))).rejects.toThrow("down");
+      expect(mirrorOf("pc-1").closed).toMatchObject({ by: "paperclip" });
+      const reopened = await harness.ctx.issues.update("pc-1", { status: "todo" }, companyId);
+      expect(await syncOwnerItem(deps, reopened)).toBe("unchanged");
+      expect(mirrorOf("pc-1").closed).toBeUndefined();
+      expect(harness.getState(ownerIndexKey(companyId))).toEqual(["pc-1"]);
+      // A later close works again.
+      expect(await syncOwnerItem(deps, await harness.ctx.issues.update("pc-1", { status: "done" }, companyId))).toBe("closed_in_linear");
+    });
+
+    it("keeps a reopened issue whose Linear move was made out of the open list", async () => {
+      // Simulate: closed by Paperclip, Linear moved, the applied mark lost.
+      linear.ownerIssues.get(linearId)!.stateType = "completed";
+      await harness.ctx.state.set(ownerMirrorKey("pc-1"), { ...mirrorOf("pc-1"), closed: { by: "paperclip", status: "done", at: "x" } });
+      const open = (await harness.ctx.issues.get("pc-1", companyId))!;
+      expect(await syncOwnerItem(deps, open)).toBe("unchanged");
+      expect(mirrorOf("pc-1").closed?.applied).toBe(true);
+      expect(harness.getState(ownerIndexKey(companyId))).toEqual([]);
+    });
   });
 
   describe("comments from Linear", () => {
@@ -328,7 +378,7 @@ describe("owner queue", () => {
       expect(comments.map((c) => c.body.split(" commented")[0])).toEqual(["ryan (the owner; linear:lin-owner)"]);
       expect(invoke).toHaveBeenCalledWith("agent-ceo", companyId, {
         reason: "Owner answered in Linear",
-        prompt: expect.stringContaining("on PCL-102 (issue id pc-1)"),
+        prompt: "The owner answered PCL-102 (issue id pc-1) in Linear (OWN-1). Read the newest comment on PCL-102 and continue.",
       });
       expect(harness.getState(commentKey("c-1"))).toMatchObject({ taskId: "pc-1" });
     });
@@ -343,7 +393,7 @@ describe("owner queue", () => {
 
     it("adds a comment without a wake when no agent created the issue", async () => {
       harness.seed({ issues: [ownerIssue("pc-1", { createdByAgentId: null })] });
-      linear = fakeLinear({ labels: [], projectId: null }, [], [commentOn("c-1")]);
+      linear = fakeLinear({ labels: [], projectId: null }, [], [commentOn("c-1", { user: ownerUser })]);
       const invoke = vi.spyOn(harness.ctx.agents, "invoke");
       expect(await handleCommentEvent({ ...deps, linear: linear.api }, delivery("c-1"))).toBe("imported_no_wake");
       expect(await harness.ctx.issues.listComments("pc-1", companyId)).toHaveLength(1);
@@ -351,10 +401,66 @@ describe("owner queue", () => {
     });
 
     it("keeps the comment and logs a wake that Paperclip refuses", async () => {
-      linear = fakeLinear({ labels: [], projectId: null }, [], [commentOn("c-1")]);
+      linear = fakeLinear({ labels: [], projectId: null }, [], [commentOn("c-1", { user: ownerUser })]);
       vi.spyOn(harness.ctx.agents, "invoke").mockRejectedValueOnce(new Error("Agent is not invokable in its current state: paused"));
       expect(await handleCommentEvent({ ...deps, linear: linear.api }, delivery("c-1"))).toBe("imported_no_wake");
       expect(harness.logs.some((l) => l.message === "Paperclip refused to wake the agent of an owner item")).toBe(true);
+    });
+
+    it("adds another person's comment with their true role, and does not wake the agent", async () => {
+      const member = { id: "user-kim", name: "Kim Lee", displayName: "kim", app: false };
+      const guest = { id: "user-g", name: "Gus", displayName: "gus", app: false, guest: true };
+      linear = fakeLinear({ labels: [], projectId: null }, [], [commentOn("c-kim", { user: member }), commentOn("c-gus", { user: guest })]);
+      const invoke = vi.spyOn(harness.ctx.agents, "invoke");
+      expect(await handleCommentEvent({ ...deps, linear: linear.api }, delivery("c-kim"))).toBe("imported_no_wake");
+      expect(await handleCommentEvent({ ...deps, linear: linear.api }, delivery("c-gus"))).toBe("imported_no_wake");
+      const bodies = (await harness.ctx.issues.listComments("pc-1", companyId)).map((c) => c.body.split(" commented")[0]);
+      expect(bodies).toEqual(["kim (workspace member, not the owner; linear:user-kim)", "gus (workspace guest, not the owner; linear:user-g)"]);
+      expect(invoke).not.toHaveBeenCalled();
+    });
+
+    it("imports the owner's comment and wakes the agent when Linear credits a bot", async () => {
+      linear = fakeLinear({ labels: [], projectId: null }, [], [commentOn("c-1", { user: ownerUser, botActor: { name: "Hermes" } })]);
+      const invoke = vi.spyOn(harness.ctx.agents, "invoke").mockResolvedValue({ runId: "run-1" });
+      expect(await handleCommentEvent({ ...deps, linear: linear.api }, delivery("c-1"))).toBe("imported");
+      expect(invoke).toHaveBeenCalledTimes(1);
+    });
+
+    it("still skips a bot comment by someone other than the owner", async () => {
+      linear = fakeLinear({ labels: [], projectId: null }, [], [commentOn("c-1", { user: null, botActor: { name: "Slack" } })]);
+      expect(await handleCommentEvent({ ...deps, linear: linear.api }, delivery("c-1"))).toBe("not_human");
+    });
+
+    it("imports a comment on an owner item whose record is still pending", async () => {
+      await harness.ctx.state.set(ownerMirrorKey("pc-1"), { ...mirrorOf("pc-1"), status: "pending" });
+      linear = fakeLinear({ labels: [], projectId: null }, [], [commentOn("c-1", { user: ownerUser })]);
+      vi.spyOn(harness.ctx.agents, "invoke").mockResolvedValue({ runId: "run-1" });
+      expect(await handleCommentEvent({ ...deps, linear: linear.api }, delivery("c-1"))).toBe("imported");
+      expect(await harness.ctx.issues.listComments("pc-1", companyId)).toHaveLength(1);
+    });
+  });
+
+  describe("lost creates", () => {
+    it("stops after MAX_CREATE_ATTEMPTS failed creates when Linear does not give the issue", async () => {
+      const issue = await seeded();
+      const create = vi.spyOn(linear.api, "createIssue").mockRejectedValue(new Error("Linear GraphQL failed: conflict"));
+      for (let i = 1; i < MAX_CREATE_ATTEMPTS; i++) await expect(syncOwnerItem(deps, issue)).rejects.toThrow("conflict");
+      expect(await syncOwnerItem(deps, issue)).toBe("lost");
+      expect(await syncOwnerItem(deps, issue)).toBe("unchanged");
+      expect((await reconcileOwnerQueue(deps, Date.now())).errors).toBe(0);
+      expect(create).toHaveBeenCalledTimes(MAX_CREATE_ATTEMPTS);
+      expect(mirrorOf("pc-1")).toMatchObject({ status: "lost", attempts: MAX_CREATE_ATTEMPTS });
+      expect(harness.getState(ownerIndexKey(companyId))).toEqual([]);
+      expect(harness.logs.filter((l) => l.message === "Gave up creating an owner item in Linear")).toHaveLength(1);
+    });
+
+    it("counts failing creates and pending retries against the per-run limit", async () => {
+      harness.seed({ issues: Array.from({ length: OWNER_CREATE_LIMIT + 5 }, (_, i) => ownerIssue(`pc-${i}`)) });
+      const create = vi.spyOn(linear.api, "createIssue").mockRejectedValue(new Error("Linear is down"));
+      await reconcileOwnerQueue(deps, Date.now());
+      expect(create).toHaveBeenCalledTimes(OWNER_CREATE_LIMIT);
+      await reconcileOwnerQueue(deps, Date.now());
+      expect(create).toHaveBeenCalledTimes(2 * OWNER_CREATE_LIMIT);
     });
   });
 
@@ -417,7 +523,7 @@ describe("owner queue through the worker", () => {
   });
 
   it("creates the owner item for an issue event when ownerQueue is set", async () => {
-    const { harness, linear } = await emitCreated({ ...raw, ownerQueue: { teamId: "team-1", assigneeLinearUserId: "lin-owner" } });
+    const { harness, linear } = await emitCreated({ ...raw, ownerQueue: { teamId: "team-1", assigneeLinearUserId: "lin-owner", paperclipUserId: "user-owner" } });
     expect(linear.createInputs).toHaveLength(1);
     expect(harness.logs.find((l) => l.message === "Synced an owner item")?.meta).toMatchObject({ outcome: "created" });
   });

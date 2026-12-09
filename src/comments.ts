@@ -96,7 +96,12 @@ export async function handleCommentEvent(
     if ((await ctx.state.get(commentKey(commentId))) !== null) return "duplicate_comment";
     const comment = await linear.comment(commentId);
     if (comment.byApp) return "by_app";
-    if (!comment.author || comment.author.app || comment.bot) return "not_human";
+    // On an owner item, the owner's comment counts even when Linear credits a
+    // bot: the owner can answer through a tool (Hermes) with a personal API
+    // key, and it is not known whether Linear sets `botActor` then. The
+    // plugin's own comments are by the app user and stop at `byApp` above.
+    const byOwner = !("link" in linked) && isOwner(comment.author, config);
+    if (!comment.author || comment.author.app || (comment.bot && !byOwner)) return "not_human";
     if (comment.inAppSessionThread) return "session_thread";
     if (config.mode === "observe") {
       ctx.logger.info("Observe mode: would import a Linear comment", { commentId, taskId: task.id });
@@ -123,10 +128,14 @@ export async function handleCommentEvent(
       return "failed";
     }
     await ctx.state.set(commentKey(commentId), { ...record, paperclipCommentId: created.id });
-    const woken =
-      "link" in linked
-        ? await wakeForComment(ctx, companyId, task, commentId, now)
-        : await wakeOwnerItemAgent(ctx, companyId, task, linked.mirror, commentId, comment.body, now);
+    let woken: boolean;
+    if ("link" in linked) woken = await wakeForComment(ctx, companyId, task, commentId, now);
+    else if (byOwner) woken = await wakeOwnerItemAgent(ctx, companyId, task, linked.mirror, commentId, now);
+    else {
+      // Only the owner's answer wakes the agent; others' comments are added.
+      ctx.logger.info("Added a comment by someone other than the owner to an owner item without a wake", { commentId, taskId: task.id });
+      woken = false;
+    }
     return woken ? "imported" : "imported_no_wake";
   } finally {
     inImport.delete(commentId);
@@ -139,9 +148,15 @@ function delegatedRole(author: { id: string; guest: boolean }, link: SessionLink
   return author.guest ? "workspace guest, not the delegator" : "workspace member, not the delegator";
 }
 
+/** The author is the configured owner, by Linear user id. */
+function isOwner(author: { id: string } | null, config: LinearConfig): boolean {
+  const owner = config.ownerQueue?.assigneeLinearUserId;
+  return Boolean(owner && author?.id === owner);
+}
+
 /** The author's role on an owner item: the owner, or someone else. */
 function ownerRole(author: { id: string; guest: boolean }, config: LinearConfig): string {
-  if (author.id === config.ownerQueue?.assigneeLinearUserId) return "the owner";
+  if (isOwner(author, config)) return "the owner";
   return author.guest ? "workspace guest, not the owner" : "workspace member, not the owner";
 }
 
@@ -163,10 +178,13 @@ async function takeWake(ctx: PluginContext, task: Issue, meta: Record<string, un
 }
 
 /**
- * Wake the agent that created an owner item. The issue is assigned to the
- * owner, so the host has no agent to wake for the issue (`requestWakeup`
- * needs an assigned agent). The plugin invokes the creating agent instead,
- * with a prompt that names the issue. A closed issue, or one that no agent
+ * Wake the agent that created an owner item, for the owner's comment only.
+ * The issue is assigned to the owner, so the host has no agent to wake for
+ * the issue (`requestWakeup` needs an assigned agent). The plugin invokes the
+ * creating agent instead. `agents.invoke` can start any company agent with
+ * any prompt, so the plugin invokes only the issue's `createdByAgentId`,
+ * with a fixed prompt that names the issue and holds no comment text: the
+ * agent reads the comment on the issue. A closed issue, or one that no agent
  * created, gets the comment and no wake.
  */
 async function wakeOwnerItemAgent(
@@ -175,7 +193,6 @@ async function wakeOwnerItemAgent(
   task: Issue,
   mirror: OwnerMirror,
   commentId: string,
-  body: string,
   now: number,
 ): Promise<boolean> {
   const agentId = task.createdByAgentId;
@@ -189,7 +206,7 @@ async function wakeOwnerItemAgent(
   try {
     await ctx.agents.invoke(agentId, companyId, {
       reason: "Owner answered in Linear",
-      prompt: `The owner commented in Linear (${mirror.identifier ?? mirror.linearIssueId}) on ${name} (issue id ${task.id}), which you assigned to them. The comment is also on ${name}:\n\n${body}`,
+      prompt: `The owner answered ${name} (issue id ${task.id}) in Linear (${mirror.identifier ?? mirror.linearIssueId}). Read the newest comment on ${name} and continue.`,
     });
     return true;
   } catch (error) {

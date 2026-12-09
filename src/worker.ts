@@ -104,6 +104,9 @@ export async function handleLinearWebhook(
     context.logger.warn("Linear plugin is not configured for this company", { companyId, problems: parsed.problems });
     return "not_configured";
   }
+  // Issue state changes matter only for owner items: without the queue, skip
+  // them before the secret resolve and the delivery record.
+  if ((input.parsedBody as { type?: unknown }).type === "Issue" && !parsed.config.ownerQueue) return "ignored_type";
   const ref = parsed.config.webhookSecret;
   const secretKey = `${companyId}:${ref.secretId}:${ref.version ?? "latest"}`;
   const resolve = () => context.secrets.resolve(ref, { companyId, configPath: "webhookSecret" });
