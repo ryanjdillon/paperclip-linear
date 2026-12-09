@@ -9,8 +9,10 @@ import {
   clearOwnerCaches,
   handleOwnerIssueEvent,
   isOwnerItem,
+  CREATE_BACKOFF_MS,
   MAX_CREATE_ATTEMPTS,
   OWNER_CREATE_LIMIT,
+  resetOwnerBackoff,
   OWNER_EVENTS,
   OWNER_PAGE,
   ownerIndexKey,
@@ -21,7 +23,8 @@ import {
   syncOwnerItem,
   type OwnerMirror,
 } from "../src/owner-queue.js";
-import { handleOwnerEvent, tokenSources } from "../src/worker.js";
+import { AppTokenSource, LinearApi, LinearError, LINEAR_TOKEN_URL } from "../src/linear/api.js";
+import plugin, { handleOwnerEvent, tokenSources } from "../src/worker.js";
 import { companyId, config, fakeLinear, humanComment, ownerIssue } from "./fakes.js";
 
 const queue: OwnerQueueConfig = {
@@ -440,18 +443,57 @@ describe("owner queue", () => {
     });
   });
 
-  describe("lost creates", () => {
-    it("stops after MAX_CREATE_ATTEMPTS failed creates when Linear does not give the issue", async () => {
+  describe("failed creates", () => {
+    const now = 1_765_000_000_000;
+
+    it("backs off after MAX_CREATE_ATTEMPTS failures on an id Linear does not give, and never gives up", async () => {
+      // A conflict: the id is taken by an issue that the read cannot see (deleted or archived).
       const issue = await seeded();
-      const create = vi.spyOn(linear.api, "createIssue").mockRejectedValue(new Error("Linear GraphQL failed: conflict"));
-      for (let i = 1; i < MAX_CREATE_ATTEMPTS; i++) await expect(syncOwnerItem(deps, issue)).rejects.toThrow("conflict");
-      expect(await syncOwnerItem(deps, issue)).toBe("lost");
-      expect(await syncOwnerItem(deps, issue)).toBe("unchanged");
-      expect((await reconcileOwnerQueue(deps, Date.now())).errors).toBe(0);
+      const create = vi.spyOn(linear.api, "createIssue").mockRejectedValue(new LinearError("Linear GraphQL failed: Entity already exists"));
+      for (let i = 0; i < MAX_CREATE_ATTEMPTS; i++) expect(await syncOwnerItem(deps, issue, now + i)).toBe("failed");
+      expect(mirrorOf("pc-1")).toMatchObject({ status: "pending", attempts: MAX_CREATE_ATTEMPTS, retryAfter: now + 2 + CREATE_BACKOFF_MS });
+      expect(await syncOwnerItem(deps, issue, now + 1000)).toBe("waiting");
+      expect(await reconcileOwnerQueue(deps, now + 2000)).toMatchObject({ failed: 0, errors: 0 });
       expect(create).toHaveBeenCalledTimes(MAX_CREATE_ATTEMPTS);
-      expect(mirrorOf("pc-1")).toMatchObject({ status: "lost", attempts: MAX_CREATE_ATTEMPTS });
-      expect(harness.getState(ownerIndexKey(companyId))).toEqual([]);
-      expect(harness.logs.filter((l) => l.message === "Gave up creating an owner item in Linear")).toHaveLength(1);
+      expect(harness.getState(ownerIndexKey(companyId))).toEqual(["pc-1"]);
+      // A day later it tries once more; if Linear gives the issue then, it links.
+      create.mockRestore();
+      expect(await syncOwnerItem(deps, issue, now + 2 + CREATE_BACKOFF_MS)).toBe("linked");
+      expect(mirrorOf("pc-1").status).toBe("linked");
+    });
+
+    it("does not count a rate-limit refusal as a failed create", async () => {
+      const issue = await seeded();
+      vi.spyOn(linear.api, "createIssue").mockRejectedValue(new LinearError("Linear GraphQL failed: 429", true));
+      for (let i = 0; i < MAX_CREATE_ATTEMPTS + 1; i++) await expect(syncOwnerItem(deps, issue, now)).rejects.toThrow("429");
+      expect(mirrorOf("pc-1").attempts).toBeUndefined();
+      expect(mirrorOf("pc-1").retryAfter).toBeUndefined();
+    });
+
+    it("marks HTTP 429 and RATELIMITED answers as rate limits", async () => {
+      const answers = [
+        { status: 429, ok: false, json: async () => ({}) },
+        { status: 400, ok: false, json: async () => ({ errors: [{ message: "Rate limit exceeded", extensions: { code: "RATELIMITED" } }] }) },
+        { status: 200, ok: true, json: async () => ({ errors: [{ message: "Team not found" }] }) },
+      ];
+      const results = [];
+      for (const answer of answers) {
+        const api = new LinearApi(async (url) => (url === LINEAR_TOKEN_URL ? { status: 200, ok: true, json: async () => ({ access_token: "t" }) } : answer), new AppTokenSource(async () => ({ status: 200, ok: true, json: async () => ({ access_token: "t" }) }), "c", "s"));
+        results.push(await api.graphql("query X { x }", {}).catch((e: LinearError) => e.rateLimited));
+      }
+      expect(results).toEqual([true, true, false]);
+    });
+
+    it("starts the count again after a config fix", async () => {
+      const issue = await seeded();
+      // A wrong team in the config fails every create.
+      const create = vi.spyOn(linear.api, "createIssue").mockRejectedValue(new LinearError("Linear GraphQL failed: Team not found"));
+      for (let i = 0; i < MAX_CREATE_ATTEMPTS; i++) await syncOwnerItem(deps, issue, now);
+      expect(await syncOwnerItem(deps, issue, now)).toBe("waiting");
+      create.mockRestore();
+      expect(await resetOwnerBackoff(harness.ctx, companyId)).toBe(1);
+      expect(await syncOwnerItem(deps, issue, now)).toBe("linked");
+      expect(linear.createInputs).toHaveLength(1);
     });
 
     it("counts failing creates and pending retries against the per-run limit", async () => {
@@ -531,5 +573,17 @@ describe("owner queue through the worker", () => {
   it("subscribes to issue created and updated events and declares agents.invoke", () => {
     expect(OWNER_EVENTS).toEqual(["issue.created", "issue.updated"]);
     expect(manifest.capabilities).toContain("agents.invoke");
+  });
+
+  it("ends the create backoff of pending owner items when the config is saved", async () => {
+    const pluginConfig = { ...raw, ownerQueue: { teamId: "team-1", assigneeLinearUserId: "lin-owner", paperclipUserId: "user-owner" } };
+    const harness = createTestHarness({ manifest, config: pluginConfig });
+    await plugin.definition.setup(harness.ctx);
+    const pending: OwnerMirror = { companyId, paperclipIssueId: "pc-1", linearIssueId: "lin-x", status: "pending", createdAt: "x", attempts: 3, retryAfter: Date.now() + 1000 };
+    await harness.ctx.state.set(ownerMirrorKey("pc-1"), pending);
+    await harness.ctx.state.set(ownerIndexKey(companyId), ["pc-1"]);
+    await plugin.definition.onConfigChanged?.(pluginConfig, { companyId });
+    const after = harness.getState(ownerMirrorKey("pc-1")) as OwnerMirror;
+    expect([after.attempts, after.retryAfter, after.status]).toEqual([undefined, undefined, "pending"]);
   });
 });

@@ -3,7 +3,14 @@ import { organizationKey, parseConfig, type LinearConfig } from "./config.js";
 import { HANDLED_COMMENT_ACTIONS, handleCommentEvent, type CommentPayload } from "./comments.js";
 import { HANDLED_SESSION_ACTIONS, handleAgentSessionEvent, type AgentSessionPayload } from "./intake.js";
 import { AppTokenSource, LinearApi, type Fetch } from "./linear/api.js";
-import { handleOwnerIssueEvent, OWNER_EVENTS, reconcileOwnerQueue, syncOwnerItem, type OwnerIssuePayload } from "./owner-queue.js";
+import {
+  handleOwnerIssueEvent,
+  OWNER_EVENTS,
+  reconcileOwnerQueue,
+  resetOwnerBackoff,
+  syncOwnerItem,
+  type OwnerIssuePayload,
+} from "./owner-queue.js";
 import { COMPANIES_KEY, RECONCILE_JOB, reconcileCompany } from "./reconcile.js";
 import { handleStatusEvent, STATUS_EVENTS } from "./status.js";
 import { checkDelivery, firstDelivery } from "./linear/webhook.js";
@@ -239,6 +246,9 @@ const plugin = definePlugin({
       await ctx.state.set(organizationKey(parsed.config.linearOrganizationId), change.companyId);
       const companies = ((await ctx.state.get(COMPANIES_KEY)) as string[] | null) ?? [];
       if (!companies.includes(change.companyId)) await ctx.state.set(COMPANIES_KEY, [...companies, change.companyId]);
+      // A config fix (team, assignee, label) ends the create backoff of owner items.
+      const reset = await resetOwnerBackoff(ctx, change.companyId);
+      if (reset > 0) ctx.logger.info("Reset the create backoff of owner items after a config change", { companyId: change.companyId, reset });
     }
   },
 

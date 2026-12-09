@@ -83,10 +83,11 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
   event payload. The plugin records `owner-mirror:<Paperclip id>` with the
   Linear id before `issueCreate`. That id is a UUID derived from the company
   and the Paperclip issue id, and `issueCreate` takes it as input, so a retry
-  or a second worker cannot make a second issue. After 3 failed creates with
-  no issue found by that id, the record becomes `lost` and the plugin stops
-  (no error text is read). `owner-mirror-linear:<Linear
-  id>` maps back for comments and webhooks. `owner-mirror-open:<company>`
+  or a second worker cannot make a second issue. A failed create with no
+  issue found by that id counts as a failure; a rate-limit refusal does not.
+  After 3 failures the plugin tries once a day, never stops for good, and a
+  config save starts the count again (no error text is read).
+  `owner-mirror-linear:<Linear id>` maps back for comments and webhooks. `owner-mirror-open:<company>`
   lists the owner items that are not closed, because plugin state cannot be
   listed; edits of that list run one after another in the worker. A comment
   on the Linear issue goes through the comment import. Only a comment whose

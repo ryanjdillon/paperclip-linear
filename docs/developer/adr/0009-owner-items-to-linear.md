@@ -49,12 +49,17 @@ If the call fails, or the record after it fails, the next sync reads the
 issue by that id and links it, with no second create. Two workers that create
 at the same time send the same id, so Linear keeps one issue. In one worker,
 an event and the job do not sync the same issue at the same time. The
-recovery does not read Linear's error text, which is not documented. A
-create that fails while Linear gives no issue with that id counts as one
-attempt. After 3 attempts the record becomes `lost`, the plugin logs it once
-with the Paperclip issue id, and it does not create again: the id can belong
-to an issue that was deleted or archived. Each create call, retries and
-failures included, counts against the limit of 50 a run.
+recovery does not read Linear's error text, which is not documented. So the
+plugin cannot tell an id held by a deleted or archived issue from a wrong
+team, assignee, or label in the config. A create that fails while Linear
+gives no issue with that id counts as one failure, and each failure is
+logged with the Paperclip issue id. A rate-limit refusal (HTTP 429 or the
+code `RATELIMITED`), or a failed read after the create, does not count.
+After 3 failures the plugin tries once a day; it never gives up for good, so
+a config mistake cannot drop the backlog. Saving the plugin config starts
+the count again for every pending owner item, so a fixed config works at
+the next run. Each create call, retries and failures included, counts
+against the limit of 50 a run.
 
 **Answers in.** A person's comment on the Linear issue goes to the Paperclip
 issue through the comment import (ADR 0008). The import finds the Paperclip
@@ -65,8 +70,11 @@ Linear user id must be `ownerQueue.assigneeLinearUserId`. Comments by other
 people are added and wake nothing. The owner can answer through a tool with
 a personal API key (Hermes), and it is not known whether Linear then credits
 a bot (`botActor`). So the owner's comment counts even when a bot is
-credited. The plugin's own comments are by the app user and are still
-skipped. The loop guard of ADR 0008 applies.
+credited. Thus an integration that posts as the owner's Linear user, for
+example a Slack sync with `botActor` set, also counts as the owner and wakes
+the agent. That is accepted: the integration acts for the owner. The
+plugin's own comments are by the app user and are still skipped. The loop
+guard of ADR 0008 applies.
 
 The Paperclip issue is assigned to the owner, so the host has no agent to
 wake for the issue. The plugin invokes the agent that created the issue

@@ -18,7 +18,19 @@ export const APP_SCOPES = "read,write,app:assignable,app:mentionable";
 /** Renew a token this long before Linear says it expires. */
 const RENEW_EARLY_MS = 24 * 60 * 60 * 1000;
 
-export class LinearError extends Error {}
+export class LinearError extends Error {
+  constructor(
+    message: string,
+    /**
+     * Linear refused the call for its rate limit (HTTP 429 or the error code
+     * RATELIMITED). The call can work later, so callers do not count it as a
+     * failure of the request itself.
+     */
+    readonly rateLimited = false,
+  ) {
+    super(message);
+  }
+}
 
 /**
  * App-actor tokens from Linear's client-credentials grant (ADR 0007): no user,
@@ -76,9 +88,16 @@ export class LinearApi {
         this.tokens.invalidate();
         continue;
       }
-      const body = (await response.json()) as { data?: T; errors?: Array<{ message: string }> };
+      const body = (await response.json().catch(() => ({}))) as {
+        data?: T;
+        errors?: Array<{ message: string; extensions?: { code?: string } }>;
+      };
       if (!response.ok || body.errors?.length) {
-        throw new LinearError(`Linear GraphQL failed: ${body.errors?.map((e) => e.message).join("; ") ?? response.status}`);
+        const rateLimited = response.status === 429 || (body.errors ?? []).some((e) => e.extensions?.code === "RATELIMITED");
+        throw new LinearError(
+          `Linear GraphQL failed: ${body.errors?.map((e) => e.message).join("; ") ?? response.status}`,
+          rateLimited,
+        );
       }
       return body.data as T;
     }
