@@ -496,6 +496,63 @@ describe("owner queue", () => {
       expect(linear.createInputs).toHaveLength(1);
     });
 
+    it("keeps the reverse link and the open list when a drop runs during a reset", async () => {
+      const issue = await seeded();
+      const create = vi.spyOn(linear.api, "createIssue").mockRejectedValue(new LinearError("Linear GraphQL failed: Team not found"));
+      for (let i = 0; i < MAX_CREATE_ATTEMPTS; i++) await syncOwnerItem(deps, issue, now);
+      create.mockRestore();
+      const linearId = mirrorOf("pc-1").linearIssueId;
+      // The issue leaves the owner; its sync drops the pending record while a config save resets.
+      const away = await harness.ctx.issues.update("pc-1", { assigneeUserId: null, assigneeAgentId: "agent-ceo" }, companyId);
+      const [outcome, reset] = await Promise.all([syncOwnerItem(deps, away, now), resetOwnerBackoff(harness.ctx, companyId)]);
+      expect([outcome, reset]).toEqual(["not_owner_item", 0]);
+      expect(harness.getState(ownerMirrorKey("pc-1"))).toBeUndefined();
+      // Back with the owner: a new create writes the reverse link and the list entry.
+      const back = await harness.ctx.issues.update("pc-1", { assigneeUserId: "user-owner", assigneeAgentId: null }, companyId);
+      expect(await syncOwnerItem(deps, back, now)).toBe("created");
+      expect(harness.getState(ownerLinearKey(linearId))).toEqual({ companyId, paperclipIssueId: "pc-1" });
+      expect(harness.getState(ownerIndexKey(companyId))).toEqual(["pc-1"]);
+    });
+
+    it("writes the reverse link and the list entry again for a reused record that lacks them", async () => {
+      const issue = await seeded();
+      const linearId = ownerIssueUuid(companyId, "pc-1");
+      // As a reset that raced a drop could leave it: a record with no link and no list entry.
+      await harness.ctx.state.set(ownerMirrorKey("pc-1"), { companyId, paperclipIssueId: "pc-1", linearIssueId: linearId, status: "pending", createdAt: "x" });
+      expect(await syncOwnerItem(deps, issue, now)).toBe("linked");
+      expect(harness.getState(ownerLinearKey(linearId))).toEqual({ companyId, paperclipIssueId: "pc-1" });
+      expect(harness.getState(ownerIndexKey(companyId))).toEqual(["pc-1"]);
+    });
+
+    it("stops the company's run at the first rate-limit refusal", async () => {
+      harness.seed({ issues: [ownerIssue("pc-1"), ownerIssue("pc-2"), ownerIssue("pc-3")] });
+      const create = vi.spyOn(linear.api, "createIssue").mockRejectedValue(new LinearError("Linear GraphQL failed: 429", true));
+      expect(await reconcileOwnerQueue(deps, now)).toMatchObject({ errors: 1, created: 0 });
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(harness.logs.some((l) => l.message === "Linear rate limit; the owner queue stops this run for the company")).toBe(true);
+    });
+
+    it("creates a new owner item in the same run when 50 others wait for their backoff", async () => {
+      const waiting = Array.from({ length: OWNER_CREATE_LIMIT }, (_, i) => ownerIssue(`pc-w${i}`));
+      harness.seed({ issues: [...waiting, ownerIssue("pc-new")] });
+      for (const w of waiting) {
+        const record: OwnerMirror = {
+          companyId,
+          paperclipIssueId: w.id,
+          linearIssueId: ownerIssueUuid(companyId, w.id),
+          status: "pending",
+          createdAt: "x",
+          attempts: MAX_CREATE_ATTEMPTS,
+          retryAfter: now + CREATE_BACKOFF_MS,
+        };
+        await harness.ctx.state.set(ownerMirrorKey(w.id), record);
+      }
+      await harness.ctx.state.set(ownerIndexKey(companyId), waiting.map((w) => w.id));
+      expect(await reconcileOwnerQueue(deps, now)).toMatchObject({ created: 1, errors: 0 });
+      expect(linear.createInputs).toHaveLength(1);
+      expect(mirrorOf("pc-new").status).toBe("linked");
+    });
+
     it("counts failing creates and pending retries against the per-run limit", async () => {
       harness.seed({ issues: Array.from({ length: OWNER_CREATE_LIMIT + 5 }, (_, i) => ownerIssue(`pc-${i}`)) });
       const create = vi.spyOn(linear.api, "createIssue").mockRejectedValue(new Error("Linear is down"));
