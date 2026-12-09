@@ -7,6 +7,12 @@ export type Fetch = (url: string, init: { method: string; headers: Record<string
 
 export const LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token";
 export const LINEAR_GRAPHQL_URL = "https://api.linear.app/graphql";
+/**
+ * Every token minted for this app, here and by the agents' rotation job, must
+ * ask for exactly these scopes. A token minted with another scope set drops
+ * `app:assignable` for the app in the whole workspace, so people can no longer
+ * delegate issues to it (DIL-864).
+ */
 export const APP_SCOPES = "read,write,app:assignable,app:mentionable";
 
 /** Renew a token this long before Linear says it expires. */

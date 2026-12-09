@@ -78,7 +78,10 @@ connection, authenticated as the same Linear app (ADR 0007):
    `POST https://api.linear.app/oauth/token` with
    `grant_type=client_credentials` and
    `scope=read,write,app:assignable,app:mentionable`, authenticated with the
-   client id and secret.
+   client id and secret. Every token for this app must ask for exactly these
+   scopes: a token with another scope set removes `app:assignable` from the
+   app in the whole workspace, and then nobody can delegate issues to it
+   (DIL-864).
 2. In Paperclip, add the Linear connection with the **API key** method and
    paste the token. Note the id of the secret it is stored in.
 3. Bind the agents that need Linear to a tool profile; start Linear writes at
