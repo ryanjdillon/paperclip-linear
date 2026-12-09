@@ -93,6 +93,12 @@ describe("Linear webhook handling", () => {
     expect(await handleLinearWebhook(harness.ctx, delivery(body), now)).toBe("duplicate");
   });
 
+  it("accepts an issue state change and ignores it when the issue is not an owner item", async () => {
+    const body = { organizationId: orgId, type: "Issue", action: "update", data: { id: "lin-x" }, updatedFrom: { stateId: "st-1" }, webhookTimestamp: now };
+    expect(await handleLinearWebhook(harness.ctx, delivery(body), now)).toBe("accepted");
+    expect(harness.logs.some((l) => l.message === "Handled a Linear issue state change" && l.meta?.outcome === "unlinked")).toBe(true);
+  });
+
   it("ignores issue deliveries and comment changes without resolving the secret", async () => {
     let resolves = 0;
     const resolve = harness.ctx.secrets.resolve;
@@ -102,6 +108,9 @@ describe("Linear webhook handling", () => {
     };
     const bodies = [
       { type: "Issue", action: "remove" },
+      { type: "Issue", action: "update" },
+      { type: "Issue", action: "update", updatedFrom: { title: "Old title" } },
+      { type: "Issue", action: "create", updatedFrom: { stateId: "st-1" } },
       { type: "Comment", action: "update" },
       { type: "Comment", action: "remove" },
       { type: "AgentSessionEvent", action: "unknown" },

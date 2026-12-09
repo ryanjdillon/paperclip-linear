@@ -211,6 +211,75 @@ export class LinearApi {
       labels: raw.labels?.nodes.map((n) => n.name) ?? [],
     };
   }
+
+  /**
+   * Create an issue as the app. The caller gives the issue id, so a retry
+   * with the same id cannot make a second issue (owner queue, ADR 0009).
+   */
+  async createIssue(input: {
+    id: string;
+    teamId: string;
+    title: string;
+    description: string;
+    assigneeId: string;
+    labelIds?: string[];
+  }): Promise<LinearIssueRef> {
+    const data = await this.graphql<{ issueCreate: { success: boolean; issue: RawIssueRef | null } }>(
+      `mutation CreateOwnerIssue($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { id identifier url state { type } } } }`,
+      { input },
+    );
+    const issue = data.issueCreate.issue;
+    if (!data.issueCreate.success || !issue) throw new LinearError("Linear did not create the issue");
+    return issueRef(issue);
+  }
+
+  /**
+   * The issues among `ids` that exist, with their state type. Linear leaves
+   * out archived issues. One call reads up to 50 ids.
+   */
+  async issueRefs(ids: string[]): Promise<Map<string, LinearIssueRef>> {
+    const found = new Map<string, LinearIssueRef>();
+    for (let i = 0; i < ids.length; i += 50) {
+      const page = ids.slice(i, i + 50);
+      const data = await this.graphql<{ issues: { nodes: RawIssueRef[] } }>(
+        `query OwnerIssues($ids: [ID!], $first: Int!) { issues(filter: { id: { in: $ids } }, first: $first) { nodes { id identifier url state { type } } } }`,
+        { ids: page, first: page.length },
+      );
+      for (const node of data.issues.nodes) found.set(node.id, issueRef(node));
+    }
+    return found;
+  }
+
+  /** The first workflow state of a type (for example completed) in a team, or null. */
+  async teamStateId(teamId: string, type: "completed" | "canceled"): Promise<string | null> {
+    const data = await this.graphql<{ workflowStates: { nodes: Array<{ id: string; position: number }> } }>(
+      `query TeamStates($team: ID!, $type: String!) { workflowStates(filter: { team: { id: { eq: $team } }, type: { eq: $type } }) { nodes { id position } } }`,
+      { team: teamId, type },
+    );
+    const states = [...data.workflowStates.nodes].sort((a, b) => a.position - b.position);
+    return states[0]?.id ?? null;
+  }
+
+  /**
+   * The id of the label with this name, case ignored, in the team or in the
+   * workspace. A team label wins over a workspace label. Null when none.
+   */
+  async labelIdByName(teamId: string, name: string): Promise<string | null> {
+    const data = await this.graphql<{ issueLabels: { nodes: Array<{ id: string; team?: { id: string } | null }> } }>(
+      `query LabelByName($name: String!) { issueLabels(filter: { name: { eqIgnoreCase: $name } }) { nodes { id team { id } } } }`,
+      { name },
+    );
+    const nodes = data.issueLabels.nodes;
+    return (nodes.find((n) => n.team?.id === teamId) ?? nodes.find((n) => !n.team))?.id ?? null;
+  }
+
+  /** Add a comment to an issue as the app. */
+  async createComment(issueId: string, body: string): Promise<void> {
+    await this.graphql(
+      `mutation CreateComment($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`,
+      { input: { issueId, body } },
+    );
+  }
 }
 
 /** The result of a state move: moved, skipped for another team, or skipped for a missing team. */
@@ -295,4 +364,24 @@ export interface LinearIssue {
   url: string;
   projectId: string | null;
   labels: string[];
+}
+
+interface RawIssueRef {
+  id: string;
+  identifier: string;
+  url: string;
+  state?: { type?: string } | null;
+}
+
+function issueRef(raw: RawIssueRef): LinearIssueRef {
+  return { id: raw.id, identifier: raw.identifier, url: raw.url, stateType: raw.state?.type ?? null };
+}
+
+/** A Linear issue as the owner queue needs it. */
+export interface LinearIssueRef {
+  id: string;
+  identifier: string;
+  url: string;
+  /** The workflow state type: triage, backlog, unstarted, started, completed, or canceled. */
+  stateType: string | null;
 }

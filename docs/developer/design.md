@@ -17,6 +17,9 @@ belongs to one team. Before each move, the plugin reads the team of the issue
 and the team of the state. If they are not the same, it skips the move and
 logs it. Thus a routed issue from another team keeps its state.
 
+Owner items are the exception (ADR 0009): Paperclip owns them, and the
+plugin creates their Linear issues, comments on them, and closes them.
+
 ## Components
 
 ```
@@ -35,7 +38,8 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
   401.
 - **Webhook handler.** First reads the delivery's type and action. It
   answers every delivery that is not an agent session `created` or
-  `prompted` event, or a `Comment` `create` event, at once, and does nothing
+  `prompted` event, a `Comment` `create` event, or an `Issue` `update` event
+  whose `updatedFrom` has `stateId` (owner items), at once, and does nothing
   else for it. Paperclip allows
   30 secret resolves a minute for each company and plugin, and bursts of
   issue and comment events used up that limit (DIL-865). For an agent
@@ -70,6 +74,24 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
   (`linear-comment-wakes:<task id>`) allows 6 comment wakes for each task in
   a rolling hour. A failed write, a refused wake, and a wake that the host
   did not queue are logged with the comment id and the task.
+- **Owner queue** (ADR 0009, off until `ownerQueue` is set). An open
+  Paperclip issue assigned to a person and no agent, not from intake, gets
+  one Linear issue in the configured team, assigned to the owner. The
+  `issue.created` and `issue.updated` events and the reconcile job sync it.
+  The event handler reads the issue again, so it does not depend on the
+  event payload. The plugin records `owner-mirror:<Paperclip id>` with the
+  Linear id before `issueCreate`. That id is a UUID derived from the company
+  and the Paperclip issue id, and `issueCreate` takes it as input, so a retry
+  or a second worker cannot make a second issue. `owner-mirror-linear:<Linear
+  id>` maps back for comments and webhooks. `owner-mirror-open:<company>`
+  lists the owner items that are not closed, because plugin state cannot be
+  listed; edits of that list run one after another in the worker. A close on
+  one side closes the other: the webhook
+  takes `Issue` `update` deliveries with `updatedFrom.stateId`. Each close is
+  recorded before it is written and marked `applied` after, and each side's
+  state is read before the write, so the echo does nothing and a failed close
+  is tried again. When the issue goes back to an agent, the plugin comments
+  once on the Linear issue and leaves it open.
 - **Event handlers.** Turn Paperclip events into Linear activities and state
   moves (table in [user docs](../user/index.md#what-shows-up-in-linear)).
 - **Reconcile job.** Plugin events arrive at most once, so every 5 minutes the
@@ -167,6 +189,7 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
 | `outbound` | Idempotency keys of writes to Linear, recorded before the call |
 | `comment_link` | Linear comment to Paperclip comment |
 | `route` | Label and Linear project to Paperclip project and lead agent; state map |
+| `owner_mirror` | Owner item: Paperclip issue, Linear issue id chosen before the create, close and moved-away marks (plugin state today) |
 
 ## Echo suppression and idempotency
 
@@ -179,6 +202,8 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
   exception (ADR 0008): a comment by the app is dropped, because the
   plugin's activities and the agents' comments come from Paperclip already.
 - An imported Linear comment id is recorded, and is not imported again.
+- An owner item's Linear id is chosen and recorded before `issueCreate`, and a
+  close is recorded before it is written (ADR 0009).
 - Paperclip writes made by the plugin have `actorType: plugin`, and the event
   handlers ignore them.
 - Every wakeup passes an idempotency key.
