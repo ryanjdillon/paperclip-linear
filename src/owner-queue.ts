@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
 import type { LinearConfig, OwnerQueueConfig } from "./config.js";
 import { ORIGIN_KIND } from "./intake.js";
-import type { LinearApi, LinearIssueRef } from "./linear/api.js";
+import { LinearError, type LinearApi, type LinearIssueRef } from "./linear/api.js";
 import { moveIssue } from "./status.js";
 
 /**
@@ -25,11 +25,15 @@ export const OWNER_MAX_PAGES = 20;
 export const OWNER_CREATE_LIMIT = 50;
 
 /**
- * Create calls for one owner item before the plugin gives up. The recovery
- * does not read Linear's error text (it is not documented): a create that
- * fails while Linear gives no issue with the id counts as one attempt.
+ * Failed creates for one owner item before the plugin slows down. Linear's
+ * error for an id that is taken is not documented, so the plugin cannot tell
+ * it from a wrong team or label in the config. It never gives up for good:
+ * after this many failures it tries once in `CREATE_BACKOFF_MS`, and a config
+ * change starts the count again. A rate-limit refusal does not count.
  */
 export const MAX_CREATE_ATTEMPTS = 3;
+/** The wait between creates after `MAX_CREATE_ATTEMPTS` failures. */
+export const CREATE_BACKOFF_MS = 24 * 60 * 60 * 1000;
 
 const CLOSED_LINEAR = new Set(["completed", "canceled"]);
 
@@ -39,14 +43,12 @@ export interface OwnerMirror {
   paperclipIssueId: string;
   /** Chosen before the create call (`ownerIssueUuid`), so a retry finds or reuses it. */
   linearIssueId: string;
-  /**
-   * `pending` until Linear confirms the issue. `lost` when the create failed
-   * `MAX_CREATE_ATTEMPTS` times and Linear does not give the issue, for
-   * example because it was deleted or archived: the plugin stops there.
-   */
-  status: "pending" | "linked" | "lost";
-  /** Create calls made so far; recorded before each call. */
+  /** `pending` until Linear confirms the issue. */
+  status: "pending" | "linked";
+  /** Failed creates so far, rate-limit refusals not counted. */
   attempts?: number;
+  /** After `MAX_CREATE_ATTEMPTS` failures: no create before this time (ms). */
+  retryAfter?: number;
   identifier?: string;
   url?: string;
   createdAt: string;
@@ -131,7 +133,8 @@ export type OwnerOutcome =
   | "observed"
   | "created"
   | "linked"
-  | "lost"
+  | "failed"
+  | "waiting"
   | "closed_in_linear"
   | "moved_away_noted"
   | "back_with_owner"
@@ -164,8 +167,9 @@ export async function syncOwnerItem(deps: OwnerDeps, issue: Issue, now = Date.no
 async function sync(deps: OwnerDeps, queue: OwnerQueueConfig, issue: Issue, now: number): Promise<OwnerOutcome> {
   const { ctx, linear } = deps;
   let mirror = (await ctx.state.get(ownerMirrorKey(issue.id))) as OwnerMirror | null;
-  if (mirror?.status === "lost") return "unchanged";
   if (mirror?.status === "pending") {
+    // Creates failed often; wait, without a Linear call, until the backoff ends.
+    if (mirror.retryAfter !== undefined && now < mirror.retryAfter && isOwnerItem(issue, queue)) return "waiting";
     // An earlier create may have reached Linear and then failed to record.
     const ref = (await linear.issueRefs([mirror.linearIssueId])).get(mirror.linearIssueId);
     if (ref) {
@@ -264,9 +268,6 @@ async function createMirror(
     await ctx.state.set(ownerLinearKey(mirror.linearIssueId), { companyId, paperclipIssueId: issue.id } satisfies OwnerLinearLink);
     await editIndex(ctx, companyId, (ids) => (ids.includes(issue.id) ? ids : [...ids, issue.id]));
   }
-  const attempts = (mirror.attempts ?? 0) + 1;
-  mirror = { ...mirror, attempts };
-  await ctx.state.set(ownerMirrorKey(issue.id), mirror);
   const labelId = await ownerLabelId(ctx, linear, queue);
   let ref: LinearIssueRef;
   try {
@@ -279,27 +280,30 @@ async function createMirror(
       ...(labelId ? { labelIds: [labelId] } : {}),
     });
   } catch (error) {
-    // Another worker can have created it with the same id.
+    // A rate-limit refusal says nothing about the request; the next run tries again.
+    if (error instanceof LinearError && error.rateLimited) throw error;
+    // Another worker can have created it with the same id. A failed read
+    // throws here too and does not count as a failed create.
     const existing = (await linear.issueRefs([mirror.linearIssueId])).get(mirror.linearIssueId);
-    if (!existing) {
-      if (attempts >= MAX_CREATE_ATTEMPTS) {
-        // The id can be taken by an issue that Linear no longer gives (deleted
-        // or archived); another create with it fails again. Stop and log once.
-        await ctx.state.set(ownerMirrorKey(issue.id), { ...mirror, status: "lost" } satisfies OwnerMirror);
-        await editIndex(ctx, companyId, (ids) => ids.filter((id) => id !== issue.id));
-        ctx.logger.error("Gave up creating an owner item in Linear", {
-          companyId,
-          paperclipIssueId: issue.id,
-          linearIssueId: mirror.linearIssueId,
-          attempts,
-          error: String(error),
-        });
-        return "lost";
-      }
-      throw error;
+    if (existing) {
+      await markLinked(ctx, mirror, existing);
+      return "linked";
     }
-    await markLinked(ctx, mirror, existing);
-    return "linked";
+    // A wrong team, assignee, or label in the config, or an id that a deleted
+    // or archived issue holds. The plugin cannot tell them apart, so it slows
+    // down and never gives up for good.
+    const attempts = (mirror.attempts ?? 0) + 1;
+    const retryAfter = attempts >= MAX_CREATE_ATTEMPTS ? now + CREATE_BACKOFF_MS : undefined;
+    await ctx.state.set(ownerMirrorKey(issue.id), { ...mirror, attempts, ...(retryAfter ? { retryAfter } : {}) } satisfies OwnerMirror);
+    ctx.logger.error("Could not create an owner item in Linear", {
+      companyId,
+      paperclipIssueId: issue.id,
+      linearIssueId: mirror.linearIssueId,
+      attempts,
+      ...(retryAfter ? { retryAfter: new Date(retryAfter).toISOString() } : {}),
+      error: String(error),
+    });
+    return "failed";
   }
   await markLinked(ctx, mirror, ref);
   ctx.logger.info("Created an owner item in Linear", { companyId, paperclipIssueId: issue.id, linearIssue: ref.identifier });
@@ -370,8 +374,8 @@ export interface OwnerReport {
   listed: number;
   created: number;
   linked: number;
-  /** Owner items whose create the plugin gave up (status `lost`). */
-  lost: number;
+  /** Creates that failed in this run (see `MAX_CREATE_ATTEMPTS`). */
+  failed: number;
   closedInLinear: number;
   closedInPaperclip: number;
   movedAway: number;
@@ -392,7 +396,7 @@ export async function reconcileOwnerQueue(deps: OwnerDeps, now: number): Promise
     listed: 0,
     created: 0,
     linked: 0,
-    lost: 0,
+    failed: 0,
     closedInLinear: 0,
     closedInPaperclip: 0,
     movedAway: 0,
@@ -403,11 +407,11 @@ export async function reconcileOwnerQueue(deps: OwnerDeps, now: number): Promise
   if (!queue) return report;
   // Every create call counts against the limit: new ones, retries of pending
   // records, and failures, so a run of failing retries cannot go past it.
-  const spent = () => report.created + report.linked + report.lost + report.observed + report.errors;
+  const spent = () => report.created + report.linked + report.failed + report.observed + report.errors;
   const count = (outcome: OwnerOutcome | OwnerCloseOutcome) => {
     if (outcome === "created") report.created++;
     else if (outcome === "linked") report.linked++;
-    else if (outcome === "lost") report.lost++;
+    else if (outcome === "failed") report.failed++;
     else if (outcome === "closed_in_linear") report.closedInLinear++;
     else if (outcome === "closed_in_paperclip") report.closedInPaperclip++;
     else if (outcome === "moved_away_noted") report.movedAway++;
@@ -472,6 +476,25 @@ export async function reconcileOwnerQueue(deps: OwnerDeps, now: number): Promise
 }
 
 /**
+ * Start the failed-create count again for a company's pending owner items.
+ * Called when the config changes: a fixed team, assignee, or label should
+ * work at the next run, not after a day of backoff. Pending items are on the
+ * open list, so the list finds them all.
+ */
+export async function resetOwnerBackoff(ctx: PluginContext, companyId: string): Promise<number> {
+  const ids = ((await ctx.state.get(ownerIndexKey(companyId))) as string[] | null) ?? [];
+  let reset = 0;
+  for (const id of ids) {
+    const mirror = (await ctx.state.get(ownerMirrorKey(id))) as OwnerMirror | null;
+    if (mirror?.status !== "pending" || (mirror.attempts === undefined && mirror.retryAfter === undefined)) continue;
+    const { attempts: _a, retryAfter: _r, ...rest } = mirror;
+    await ctx.state.set(ownerMirrorKey(id), rest satisfies OwnerMirror);
+    reset++;
+  }
+  return reset;
+}
+
+/**
  * The Paperclip issue for a mirrored Linear issue, for the comment import. A
  * `pending` record counts too: a comment on the Linear issue shows that the
  * create reached Linear, and the next sync links the record.
@@ -484,7 +507,7 @@ export async function ownerItemFor(
   const link = (await ctx.state.get(ownerLinearKey(linearIssueId))) as OwnerLinearLink | null;
   if (!link || link.companyId !== companyId) return null;
   const mirror = (await ctx.state.get(ownerMirrorKey(link.paperclipIssueId))) as OwnerMirror | null;
-  if (!mirror || mirror.status === "lost" || mirror.linearIssueId !== linearIssueId) return null;
+  if (!mirror || mirror.linearIssueId !== linearIssueId) return null;
   const task = await ctx.issues.get(link.paperclipIssueId, companyId);
   return task ? { task, mirror } : null;
 }

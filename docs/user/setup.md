@@ -100,6 +100,13 @@ it only logs the owner items it would create. When you turn it on in `act`
 mode, the reconcile job creates the Linear issues of the open owner items,
 at most 50 in each 5-minute run. ADR 0009 has the details.
 
+If creates fail, the log shows "Could not create an owner item in Linear"
+with the Paperclip issue id. After 3 failures for one item, the plugin tries
+it only once a day. A wrong `teamId`, `assigneeLinearUserId`, or label is
+the usual cause: fix the config and save it. Saving starts the count again,
+so the next 5-minute run tries all pending items. Linear's rate limit does
+not count as a failure.
+
 ## Agents in Linear
 
 Agents create and update Linear issues through Paperclip's built-in Linear
