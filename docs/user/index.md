@@ -72,7 +72,10 @@ plugin does it for them (ADR 0009).
   you do not need it.
 - Issues that came from Linear, issues assigned to an agent or to another
   person, issues that you created, and closed issues are not owner items. Later edits of the Paperclip title or
-  description, and agents' Paperclip comments, do not go to Linear.
+  description do not go to Linear.
+- An agent's comment on the Paperclip issue goes to the Linear issue, after
+  the line "From the Paperclip agent:" (ADR 0010). People's Paperclip
+  comments do not.
 
 ## Issues that agents file in a team
 
@@ -90,6 +93,8 @@ unassigned (ADR 0010).
   issue and wakes the agent that created it, as for owner items. Comments by
   other people are added without a wake.
 - Complete or cancel either side, and the other side closes.
+- An agent's comment on the Paperclip issue goes to the Linear issue, as for
+  owner items.
 - A team that is not in `mirrorTeams` is refused: the plugin logs it, and no
   Linear issue is made.
 

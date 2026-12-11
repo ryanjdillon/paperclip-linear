@@ -64,6 +64,16 @@ Paperclip `v2026.1117.0`, `server/src/services/issues.ts`,
 rule reads the label names on the issue and needs no label lookup. An issue
 without `labels` has no team label.
 
+**Agent comments.** An agent's comment on a mirrored issue, of any rule,
+goes to its Linear issue as a comment by the app, after the line "From the
+Paperclip agent:". The plugin records the outbound key
+`mirror-comment:<Paperclip comment id>` before the call, so a repeated event
+posts once. Only comments with `actorType: agent` go out. The comments that
+the import adds are the plugin's, and a person's Paperclip comment stays in
+Paperclip, as for intake tasks. The import skips the app's comments
+(ADR 0008), so a posted comment does not come back. A comment on a mirror
+that Linear has not confirmed stays in Paperclip.
+
 ## Alternatives considered
 
 - **An agent tool that creates Linear issues.** Needs an agent credential
@@ -80,7 +90,8 @@ without `labels` has no team label.
 - An agent can put an issue on any allowed team's board. The allowlist is
   the control; an agent cannot name a team outside it.
 - Edits of the Paperclip title or description after the create do not go to
-  Linear, as for owner items.
+  Linear. Agent comments do, for both rules; before this record, agents'
+  comments on owner items stayed in Paperclip.
 - To be confirmed by a live run: that Linear takes a parent in another team
   (for example a BRY issue under a BUS task). If it refuses, the create
   fails and backs off like any failed create, and the log names the rule.
