@@ -96,11 +96,19 @@ describe("ctx.issues.answerQuestions in the test harness", () => {
 
   it("answers a pending card for an active member, and replays as not applied", async () => {
     const harness = setup(["issue.interactions.respond"]);
-    const first = await harness.ctx.issues.answerQuestions("pc-1", "card-1", { answers, actorUserId: "user-owner" }, companyId);
+    const answer = () => harness.ctx.issues.answerQuestions("pc-1", "card-1", { answers, actorUserId: "user-owner" }, companyId);
+    const first = await answer();
     expect(first).toMatchObject({ applied: true, interaction: { id: "card-1", status: "answered" } });
-    const replay = await harness.ctx.issues.answerQuestions("pc-1", "card-2", { answers, actorUserId: "user-owner" }, companyId);
-    expect(replay.applied).toBe(false);
+    const replay = await answer();
+    expect(replay).toMatchObject({ applied: false, interaction: { id: "card-1", status: "answered" } });
+    const answeredBefore = await harness.ctx.issues.answerQuestions("pc-1", "card-2", { answers, actorUserId: "user-owner" }, companyId);
+    expect(answeredBefore.applied).toBe(false);
   });
+
+  // No addressee test here: the SDK test harness does not model the
+  // resolver-audience (addressee) policy. The host enforces it inside the
+  // answerQuestions service; the upstream database tests cover the host side
+  // (docs/paperclip-patches.md).
 
   it("refuses a viewer, a missing actor, and other kinds", async () => {
     const harness = setup(["issue.interactions.respond"]);

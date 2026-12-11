@@ -4,7 +4,9 @@
 //
 // - The host RPC handler issues.answerQuestions exists, is gated on
 //   issue.interactions.respond, and passes its params to the host service.
-// - The host service (buildHostServices in server.mjs) has answerQuestions.
+// - The host service method answerQuestions (in buildHostServices, server.mjs)
+//   runs its checks in order, refuses bad calls before the service, replays
+//   a resolved card as applied:false, and passes the expected arguments.
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import assert from "node:assert/strict";
@@ -57,23 +59,97 @@ const result = await allowed["issues.answerQuestions"](params, context);
 assert.deepEqual(calls, [params], "the handler did not pass its params to the host service");
 assert.equal(result.applied, true);
 
-// Host service: buildHostServices is not exported, so check the source text.
+// Host service: buildHostServices is not exported and needs a database, so
+// lift the patched answerQuestions method out of server.mjs and run it with
+// stubs in place of the names it closes over. This checks its behaviour:
+// which checks run, in which order, and what it passes to the service.
 const serverFile = path.join(runtimeDir, "server.mjs");
 const server = await readFile(serverFile, "utf8");
-const start = server.indexOf("function buildHostServices(");
-assert.notEqual(start, -1, "server.mjs has no buildHostServices");
-const method = server.indexOf("async answerQuestions(params)", start);
-assert.notEqual(method, -1, "buildHostServices has no answerQuestions");
-const body = server.slice(method, server.indexOf("\n      },\n", method));
-for (const needed of [
-  "requireActiveHumanMember(companyId, params.actorUserId)",
-  'current.kind !== "ask_user_questions"',
-  'current.status !== "pending"',
-  "respondIssueThreadInteractionSchema.parse(",
-  "validateNativeQuestionResponseInput(",
-  "interactions.answerQuestions(",
+const hostStart = server.indexOf("function buildHostServices(");
+assert.notEqual(hostStart, -1, "server.mjs has no buildHostServices");
+const methodStart = server.indexOf("async answerQuestions(params) {", hostStart);
+assert.notEqual(methodStart, -1, "buildHostServices has no answerQuestions");
+const methodEnd = server.indexOf("\n      },\n", methodStart);
+const methodSource = server.slice(methodStart, methodEnd) + "\n}";
+
+const closure = [
+  "ensureCompanyId", "ensurePluginAvailableForCompany", "requireInCompany", "issues2",
+  "requireActiveHumanMember", "interactions", "respondIssueThreadInteractionSchema",
+  "validateNativeQuestionResponseInput", "logPluginActivity",
+];
+const build = new Function(...closure, `return { ${methodSource} };`);
+
+function stubs({ issue = {}, interaction = {}, member = true } = {}) {
+  const log = [];
+  const theIssue = { id: "issue-1", companyId: "company-1", status: "in_progress", identifier: "PCL-1", ...issue };
+  const card = { id: "interaction-1", issueId: "issue-1", companyId: "company-1", kind: "ask_user_questions", status: "pending", ...interaction };
+  const deps = {
+    ensureCompanyId: (id) => { log.push("ensureCompanyId"); return id; },
+    ensurePluginAvailableForCompany: async () => { log.push("pluginAvailable"); },
+    requireInCompany: (_name, record, companyId) => {
+      log.push("requireInCompany");
+      if (!record || record.companyId !== companyId) throw new Error("Issue not found");
+      return record;
+    },
+    issues2: { getById: async () => theIssue },
+    requireActiveHumanMember: async (_companyId, userId) => {
+      log.push(`member:${userId}`);
+      if (!member) throw new Error("not an active human member");
+    },
+    interactions: {
+      getById: async () => { log.push("getInteraction"); return card; },
+      answerQuestions: async (issueArg, interactionId, input, actor) => {
+        log.push("service.answerQuestions");
+        deps.serviceCall = { issueArg, interactionId, input, actor };
+        return { ...card, status: "answered" };
+      },
+    },
+    respondIssueThreadInteractionSchema: {
+      parse: (body) => {
+        log.push("schema.parse");
+        if (!Array.isArray(body.answers) || body.answers.some((a) => !a.questionId)) throw new Error("invalid answers");
+        return body;
+      },
+    },
+    validateNativeQuestionResponseInput: async () => { log.push("nativeValidate"); },
+    logPluginActivity: async (entry) => { log.push(`activity:${entry.action}`); },
+  };
+  const host = build(...closure.map((name) => deps[name]));
+  return { host, log, deps };
+}
+
+{
+  const { host, log, deps } = stubs();
+  const out = await host.answerQuestions(params);
+  assert.deepEqual(log, [
+    "ensureCompanyId", "pluginAvailable", "requireInCompany", "member:user-1", "getInteraction",
+    "schema.parse", "nativeValidate", "service.answerQuestions", "activity:issue.thread_interaction_answered",
+  ], "answerQuestions does not run its checks in the expected order");
+  assert.deepEqual(deps.serviceCall, {
+    issueArg: { id: "issue-1", companyId: "company-1", status: "in_progress" },
+    interactionId: "interaction-1",
+    input: { answers: params.answers, summaryMarkdown: null },
+    actor: { userId: "user-1" },
+  }, "answerQuestions does not pass the expected arguments to the service");
+  assert.equal(out.applied, true);
+}
+for (const [label, setup, call, message] of [
+  ["no actor", {}, { ...params, actorUserId: undefined }, "actorUserId is required"],
+  ["not a member", { member: false }, params, "not an active human member"],
+  ["chat issue, other user", { issue: { conversationAgentId: "agent-1", conversationUserId: "user-2" } }, params, "conversation owner"],
+  ["other issue", { interaction: { issueId: "issue-2" } }, params, "not found for this issue"],
+  ["other kind", { interaction: { kind: "request_confirmation" } }, params, "cannot be answered"],
+  ["invalid answers", {}, { ...params, answers: [{ questionId: "", optionIds: [] }] }, "invalid answers"],
 ]) {
-  assert.ok(body.includes(needed), `answerQuestions does not call ${needed}`);
+  const { host, log } = stubs(setup);
+  await assert.rejects(host.answerQuestions(call), (e) => String(e?.message).includes(message), `${label}: not refused`);
+  assert.ok(!log.includes("service.answerQuestions"), `${label}: the service was called`);
+}
+{
+  const { host, log } = stubs({ interaction: { status: "answered" } });
+  const out = await host.answerQuestions(params);
+  assert.equal(out.applied, false, "a card that is not pending does not replay as applied:false");
+  assert.ok(!log.includes("service.answerQuestions") && !log.some((e) => e.startsWith("activity:")));
 }
 
 console.log("paperclip patches: verified issues.answerQuestions");
