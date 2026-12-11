@@ -9,7 +9,8 @@ A Paperclip plugin that lets the owner chat with Paperclip's leads in Matrix
   lead's room.
 - A card that waits on the owner (`ask_user_questions`,
   `request_confirmation`), and an owner question, go to the lead's room with
-  numbered options. The owner's tap answers it in Paperclip.
+  numbered options. The owner's tap answers it in Paperclip. An answer to
+  an owner question wakes the agent that asked it.
 
 The design and its decisions are in [docs](docs/index.md). It uses the
 shared code in [packages/shared](../../packages/shared/README.md).
@@ -46,15 +47,21 @@ then go to the lead whose name is first in sort order.
 | `issue.comments.create_human_attributed` | Write the owner's text and answers as the owner (`actorUserId`), so the comment wakes the assignee and the Linear plugin can forward it. |
 | `issue.interactions.read` | List the cards on an issue. |
 | `issue.interactions.respond` | Accept or reject a confirmation (`respondInteraction`), and answer questions (`answerQuestions`, the patched SDK; see [the patches page](../../docs/paperclip-patches.md)). |
+| `agents.invoke` | Wake the agent that asked an owner question, after the owner's answer. The question is assigned to the owner, so the owner's comment wakes no agent. The plugin invokes only the issue's `createdByAgentId`, with a fixed prompt that holds no text from the owner, at most 6 times an hour for each issue. |
 | `plugin.state.read`, `plugin.state.write` | Delivery dedupe, the Matrix event claims, the sent-state of each message, the open-card index, and the plugin's own comment ids. |
 | `jobs.schedule` | The 15-minute reconcile job. |
 | `http.outbound` | Send messages to Hermes through the host's `http.fetch`. |
 
-The plugin creates no issues, starts no agents, and reads no agent records.
-It acts as the owner only with the fixed `ownerUserId` from its config,
-never with an id from a message.
+The plugin creates no issues and reads no agent records. It acts as the
+owner only with the fixed `ownerUserId` from its config, never with an id
+from a message.
 
-## The contract with Hermes (v1)
+A card answer gets one comment, `Owner answer: <label>`: the host keeps the
+answer and `summaryMarkdown` in the card's result and writes no comment of
+its own (`answerQuestions` in Paperclip v2026.1117.0). The host's
+question-response delivery wakes the agent that asked the card.
+
+## The contract with Hermes (v1.1)
 
 Each message is an HTTPS POST with a JSON body. The headers are
 `X-Owner-Chat-Timestamp` (unix seconds), `X-Owner-Chat-Delivery` (a UUID),
@@ -77,18 +84,29 @@ The plugin to Hermes:
   option 2 rejects), or `owner_question` (with `interactionId: null`).
 - `{"type":"card_resolved","issueId","interactionId"|null,"answer"}`
 
-### What the plugin answers
+### What the plugin answers (v1.1)
 
-The host, not the plugin, writes the HTTP answer of a webhook: 200 when the
-plugin returns, 502 when it throws. A plugin cannot answer 401. So:
+v1 asked for 200 `{"ok":true}` and 401. The host, not the plugin, writes the
+HTTP answer of a webhook (`server/src/routes/plugins.ts` in Paperclip
+v2026.1117.0): 200 `{"deliveryId","status":"success"}` when the plugin
+returns, and 502 `{"deliveryId","status":"failed","error":"<message>"}` when
+it throws. The plugin cannot set the status or the body, except through the
+error message. So v1.1 marks a refused delivery with the error message
+`owner-chat refused: <reason>`:
 
 | Case | Answer | Hermes does |
 | --- | --- | --- |
-| Done, a duplicate, or a message that is not valid | 200 | Nothing more |
-| Bad signature, checked against a fresh secret | 200, nothing done, logged as `rejected` | Nothing more; look in the plugin log |
-| Timestamp more than 60 s off | 200, nothing done, logged as `stale` | Nothing more |
-| Signature mismatch, and the secret was resolved in the last 10 s | 502 | Retry later; a rotated secret then passes |
-| A write failed | 502 | Retry with backoff under the same delivery id |
+| Done, or a duplicate (delivery id or Matrix event id) | 200, `"status":"success"` | Nothing more |
+| Refused; nothing done | 502, `"error":"owner-chat refused: <reason>"` | A failure; do not retry. Tell the owner. |
+| Any other 502 (a failed write, or a signature mismatch while the secret cannot be resolved again yet) | 502, another `error` | Retry with backoff under the same delivery id |
+
+The reasons of a refusal are `bad_signature` (checked against a freshly
+resolved secret), `missing_headers`, `stale` (timestamp more than 60 s
+off), `invalid` (the body does not match the contract), `unknown_lead`,
+`not_found` (no such issue or card), `not_for_owner` (the card or issue
+does not wait on the owner), `bad_choice` (no option with that index), and
+`not_configured`. A refused message with a Matrix event id can be sent
+again, corrected, under a new delivery id.
 
 Hermes must sign each retry again with a new timestamp, under the same
 delivery id. A retry with the first timestamp is stale after 60 s.
