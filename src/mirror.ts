@@ -48,6 +48,16 @@ export interface MirrorRule {
   description(issue: Issue, paperclipUrl?: string): string;
   /** A rule's own step for a linked mirror that is open on both sides; null when it does nothing. */
   onOpenLinked?(deps: MirrorDeps, issue: Issue, record: MirrorRecord, now: number): Promise<MirrorOutcome | null>;
+  /**
+   * Called for an issue that has no record and that no rule matches, so the
+   * rule can say once why it skipped an issue that asked for Linear.
+   */
+  noteSkipped?(deps: MirrorDeps, issue: Issue): Promise<void>;
+  /**
+   * True when a pending record cannot be created now and must wait with no
+   * Linear call, for example when its team left the config.
+   */
+  parked?(deps: MirrorDeps, record: MirrorRecord): Promise<boolean>;
   /** True when a Linear comment by this author wakes the agent that created the issue. */
   wakes(author: { id: string } | null): boolean;
   /** The author's role, named in the imported comment. */
@@ -143,12 +153,18 @@ async function sync(deps: MirrorDeps, rules: MirrorRule[], issue: Issue, now: nu
   let mirror = (await ctx.state.get(ownerMirrorKey(issue.id))) as MirrorRecord | null;
   if (!mirror) {
     const rule = rules.find((r) => r.matches(issue));
-    return rule ? createMirror(deps, rule, issue, null, now) : "not_owner_item";
+    if (rule) return createMirror(deps, rule, issue, null, now);
+    for (const r of rules) await r.noteSkipped?.(deps, issue);
+    return "not_owner_item";
   }
   // A record keeps its rule. When the config turns the rule off, the record waits.
   const rule = rules.find((r) => r.name === recordRule(mirror!));
   if (!rule) return "off";
   if (mirror.status === "pending") {
+    // The rule cannot create it now (its team left the config): wait with no
+    // Linear call. The record stays, because an earlier create may have
+    // reached Linear; it is checked when the team is back.
+    if (await rule.parked?.(deps, mirror)) return "waiting";
     // Creates failed often; wait, without a Linear call, until the backoff ends.
     if (mirror.retryAfter !== undefined && now < mirror.retryAfter && rule.matches(issue)) return "waiting";
     // An earlier create may have reached Linear and then failed to record.
@@ -393,7 +409,17 @@ export async function reconcileMirrors(deps: MirrorDeps, now: number): Promise<M
   if (rules.length === 0) return report;
   // Every create call counts against the limit: new ones, retries of pending
   // records, and failures, so a run of failing retries cannot go past it.
-  const spent = () => report.created + report.linked + report.failed + report.observed + report.errors;
+  // Every other sync that called Linear counts too: a pending record's
+  // check, a close, and a note.
+  let checks = 0;
+  const spent = () =>
+    report.created + report.linked + report.failed + report.observed + report.errors + report.closedInLinear + report.movedAway + checks;
+  const NO_CALL = new Set<MirrorOutcome>(["created", "linked", "failed", "observed", "waiting", "off", "busy", "closed_in_linear", "moved_away_noted"]);
+  const syncCounted = async (issue: Issue, pending: boolean) => {
+    const outcome = await syncMirror(deps, issue, now);
+    count(outcome);
+    if (pending && !NO_CALL.has(outcome)) checks++;
+  };
   const count = (outcome: MirrorOutcome | MirrorCloseOutcome) => {
     if (outcome === "created") report.created++;
     else if (outcome === "linked") report.linked++;
@@ -408,11 +434,15 @@ export async function reconcileMirrors(deps: MirrorDeps, now: number): Promise<M
     for (let page = 0; page < MIRROR_MAX_PAGES; page++) {
       const issues = await ctx.issues.list({ companyId, status, limit: MIRROR_PAGE, offset: page * MIRROR_PAGE });
       for (const issue of issues) {
-        if (!rules.some((rule) => rule.matches(issue))) continue;
+        if (!rules.some((rule) => rule.matches(issue))) {
+          for (const rule of rules) await rule.noteSkipped?.(deps, issue);
+          continue;
+        }
         report.listed++;
         if (spent() >= MIRROR_CREATE_LIMIT) continue;
         try {
-          count(await syncMirror(deps, issue, now));
+          const record = (await ctx.state.get(ownerMirrorKey(issue.id))) as MirrorRecord | null;
+          await syncCounted(issue, record?.status === "pending");
         } catch (error) {
           report.errors++;
           ctx.logger.error("Mirror sync failed for an issue", { companyId, issueId: issue.id, error: String(error) });
@@ -452,7 +482,7 @@ export async function reconcileMirrors(deps: MirrorDeps, now: number): Promise<M
       if (mirror.status === "linked" && !closedHere && CLOSED_LINEAR.has(stateType ?? "")) {
         count(await closeFromLinear(deps, mirror.paperclipIssueId, stateType, now));
       } else {
-        count(await syncMirror(deps, issue, now));
+        await syncCounted(issue, mirror.status === "pending");
       }
     } catch (error) {
       report.errors++;

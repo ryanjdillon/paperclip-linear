@@ -4,8 +4,9 @@ import type { Issue } from "@paperclipai/plugin-sdk";
 import { parseConfig, type LinearConfig } from "../src/config.js";
 import { ORIGIN_KIND } from "../src/intake.js";
 import manifest from "../src/manifest.js";
-import { reconcileMirrors, syncMirror } from "../src/mirror.js";
-import { clearMirrorCaches, ownerMirrorKey, type MirrorRecord } from "../src/mirror-state.js";
+import { MIRROR_CREATE_LIMIT, reconcileMirrors, syncMirror } from "../src/mirror.js";
+import { AppTokenSource, LinearApi } from "../src/linear/api.js";
+import { clearMirrorCaches, ownerIndexKey, ownerMirrorKey, type MirrorRecord } from "../src/mirror-state.js";
 import { ownerIssueUuid } from "../src/owner-rule.js";
 import { ANCESTOR_WAIT_MS, isTeamItem, teamIssueUuid, teamKeys } from "../src/team-rule.js";
 import { handleOwnerEvent, tokenSources } from "../src/worker.js";
@@ -286,5 +287,59 @@ describe("team rule parent order", () => {
     } satisfies MirrorRecord);
     expect(await syncMirror(deps, (await harness.ctx.issues.get("pc-child", companyId))!)).toBe("not_owner_item");
     expect(linear.createInputs).toEqual([]);
+  });
+});
+
+describe("team rule allowlist cost", () => {
+  let harness: ReturnType<typeof createTestHarness>;
+  let linear: ReturnType<typeof fakeLinear>;
+  let deps: { ctx: typeof harness.ctx; linear: typeof linear.api; companyId: string; config: LinearConfig };
+
+  beforeEach(() => {
+    clearMirrorCaches();
+    harness = createTestHarness({ manifest });
+    linear = fakeLinear({ labels: [], projectId: null });
+    deps = { ctx: harness.ctx, linear: linear.api, companyId, config: teamConfig() };
+  });
+
+  const warnings = (text: string) => harness.logs.filter((l) => l.level === "warn" && l.message.includes(text)).length;
+
+  it("does not sync an unknown or a doubled team label, and warns once", async () => {
+    harness.seed({ issues: [teamIssue("pc-1", { labels: [label("linear:DIL")] }), teamIssue("pc-2", { labels: [label("linear:BRY"), label("linear:BUS")] })] });
+    for (let run = 0; run < 2; run++) expect(await reconcileMirrors(deps, Date.now())).toMatchObject({ listed: 0, created: 0 });
+    expect(warnings("not in mirrorTeams")).toBe(1);
+    expect(warnings("more than one")).toBe(1);
+    expect(linear.tokenCount()).toBe(0);
+  });
+
+  it("parks a pending record whose team left mirrorTeams, with no Linear call", async () => {
+    harness.seed({ issues: [teamIssue("pc-1", { labels: [label("linear:OPS")] })] });
+    const pending: MirrorRecord = { companyId, paperclipIssueId: "pc-1", linearIssueId: "lin-x", status: "pending", rule: "team", teamId: "team-ops", createdAt: "x", attempts: 1 };
+    await harness.ctx.state.set(ownerMirrorKey("pc-1"), pending);
+    await harness.ctx.state.set(ownerIndexKey(companyId), ["pc-1"]);
+    for (let run = 0; run < 2; run++) await reconcileMirrors(deps, Date.now());
+    expect(await syncMirror(deps, (await harness.ctx.issues.get("pc-1", companyId))!)).toBe("waiting");
+    expect(harness.getState(ownerMirrorKey("pc-1"))).toEqual(pending);
+    expect(warnings("left mirrorTeams")).toBe(1);
+    expect(linear.createInputs).toEqual([]);
+  });
+
+  it("counts the Linear checks of pending records against the per-run limit", async () => {
+    let checks = 0;
+    const counting: typeof linear.fetch = async (url, init) => {
+      if (init.body.includes("OwnerIssues")) checks++;
+      return linear.fetch(url, init);
+    };
+    const api = new LinearApi(counting, new AppTokenSource(counting, "client-1", "secret"));
+    const ids = Array.from({ length: MIRROR_CREATE_LIMIT + 5 }, (_, i) => `pc-${i}`);
+    // Each issue went to an agent before Linear confirmed it: each check reads Linear, then drops the record.
+    harness.seed({ issues: ids.map((id) => teamIssue(id, { assigneeAgentId: "agent-ra" })) });
+    for (const id of ids) {
+      await harness.ctx.state.set(ownerMirrorKey(id), { companyId, paperclipIssueId: id, linearIssueId: `lin-${id}`, status: "pending", rule: "team", teamId: "team-bry", createdAt: "x" } satisfies MirrorRecord);
+    }
+    await harness.ctx.state.set(ownerIndexKey(companyId), ids);
+    await reconcileMirrors({ ...deps, linear: api }, Date.now());
+    // No record is linked, so there is no batch read: only the checks, up to the limit.
+    expect(checks).toBe(MIRROR_CREATE_LIMIT);
   });
 });

@@ -2,7 +2,7 @@ import type { Issue } from "@paperclipai/plugin-sdk";
 import type { LinearConfig, MirrorTeamConfig } from "./config.js";
 import { ORIGIN_KIND } from "./intake.js";
 import type { MirrorDeps, MirrorRule, MirrorTarget } from "./mirror.js";
-import { labelIdFor, ownerMirrorKey, type MirrorRecord } from "./mirror-state.js";
+import { labelIdFor, mirrorWarnedKey, ownerMirrorKey, type MirrorRecord } from "./mirror-state.js";
 import { isOwner, isOwnerItem, mirrorUuid, ownerRole, withFooter } from "./owner-rule.js";
 
 /**
@@ -37,8 +37,8 @@ export type TeamItemFields = Pick<
 /**
  * True when an issue asks for a Linear issue in a team: open, created by an
  * agent, assigned to no one, not hidden, not from intake, and with a
- * `linear:<TEAM>` label. The team key is checked when the issue is synced,
- * so an unknown key is logged.
+ * `linear:<TEAM>` label. The rule also checks the key against the allowlist,
+ * and logs a refused key once.
  */
 export function isTeamItem(issue: TeamItemFields): boolean {
   if (issue.status === "done" || issue.status === "cancelled") return false;
@@ -102,27 +102,49 @@ export async function linkedAncestor(
   return { parentId: null };
 }
 
+/**
+ * Log a warning about one issue once: the reconcile job sees the issue every
+ * run, and the warning does not change between runs.
+ */
+async function warnOnce(deps: MirrorDeps, issueId: string, message: string, meta: Record<string, unknown>): Promise<void> {
+  const key = mirrorWarnedKey(issueId);
+  const warned = ((await deps.ctx.state.get(key)) as string[] | null) ?? [];
+  if (warned.includes(message)) return;
+  await deps.ctx.state.set(key, [...warned, message]);
+  deps.ctx.logger.warn(message, { issueId, ...meta });
+}
+
 /** The team rule for a configured `mirrorTeams` allowlist. */
 export function teamRule(config: LinearConfig, teams: Record<string, MirrorTeamConfig>): MirrorRule {
   const queue = config.ownerQueue;
-  const willMirror = (issue: Issue) => isTeamItem(issue) || (queue !== undefined && isOwnerItem(issue, queue));
+  /** The allowed team of an eligible issue with one team label; null otherwise. */
+  const teamOf = (issue: Issue): MirrorTeamConfig | null => {
+    if (!isTeamItem(issue)) return null;
+    const keys = teamKeys(issue);
+    return keys.length === 1 ? (teams[keys[0]] ?? null) : null;
+  };
+  const matches = (issue: Issue) => teamOf(issue) !== null;
+  const willMirror = (issue: Issue) => matches(issue) || (queue !== undefined && isOwnerItem(issue, queue));
+  const teamIds = new Set(Object.values(teams).map((team) => team.teamId));
   return {
     name: "team",
-    matches: isTeamItem,
-    target: async (deps, issue): Promise<MirrorTarget | null> => {
+    matches,
+    noteSkipped: async (deps, issue) => {
+      // An eligible issue whose team label the allowlist refuses, or that has two.
+      if (!isTeamItem(issue) || matches(issue)) return;
       const keys = teamKeys(issue);
-      if (keys.length !== 1) {
-        deps.ctx.logger.warn("A Paperclip issue has more than one linear:<TEAM> label; it is not mirrored", { issueId: issue.id, keys });
-        return null;
-      }
-      const team = teams[keys[0]];
-      if (!team) {
-        deps.ctx.logger.warn("A Paperclip issue names a team that is not in mirrorTeams; it is not mirrored", {
-          issueId: issue.id,
-          key: keys[0],
-        });
-        return null;
-      }
+      await warnOnce(deps, issue.id, keys.length > 1 ? "A Paperclip issue has more than one linear:<TEAM> label; it is not mirrored" : "A Paperclip issue names a team that is not in mirrorTeams; it is not mirrored", { keys });
+    },
+    parked: async (deps, record) => {
+      if (!record.teamId || teamIds.has(record.teamId)) return false;
+      await warnOnce(deps, record.paperclipIssueId, "A pending mirrored issue's team left mirrorTeams; it waits until the team is back", {
+        teamId: record.teamId,
+      });
+      return true;
+    },
+    target: async (deps, issue): Promise<MirrorTarget | null> => {
+      const team = teamOf(issue);
+      if (!team) return null;
       // Wait for an ancestor that is about to get its Linear issue; a later
       // run creates this one as its sub-issue.
       const ancestor = await linkedAncestor(deps, issue, willMirror);
