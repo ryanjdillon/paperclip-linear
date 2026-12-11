@@ -1,0 +1,156 @@
+diff --git a/dist/protocol.d.ts b/dist/protocol.d.ts
+index b643c087372d3ce93968236529a1f140f6ba7f63..2657a061c58e7aac6b925a179b84be5210dcdd54 100644
+--- a/dist/protocol.d.ts
++++ b/dist/protocol.d.ts
+@@ -2,6 +2,7 @@ import type { PluginWorkspaceParams, PluginWorkspaceResult } from "./workspace-p
+ import type { PluginEnvironmentTaskParams, PluginEnvironmentTaskResult } from "./environment-tasks.js";
+ import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity } from "./types.js";
+ import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
++import type { AskUserQuestionsAnswer } from "@paperclipai/shared";
+ import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
+ /**
+  * JSON-RPC 2.0 message types and protocol helpers for the host ↔ worker IPC
+@@ -1891,6 +1892,25 @@ export interface WorkerToHostMethods {
+             applied: boolean;
+         }
+     ];
++    "issues.answerQuestions": [
++        params: {
++            issueId: string;
++            interactionId: string;
++            companyId: string;
++            /** One entry per answered question, as the web app's respond route takes them. */
++            answers: AskUserQuestionsAnswer[];
++            summaryMarkdown?: string | null;
++            /**
++             * Active human company member the answers are attributed to. Required,
++             * with the same host-side re-verification as `issues.respondInteraction`.
++             */
++            actorUserId?: string;
++        },
++        result: {
++            interaction: IssueThreadInteraction;
++            applied: boolean;
++        }
++    ];
+     "issues.listAttachments": [
+         params: {
+             issueId: string;
+diff --git a/dist/testing.js b/dist/testing.js
+index 30c010b769b9ad5e7c49cdd632354294ede36ba5..f6f85ff145a04971b84e6d31e26ce33064e057a6 100644
+--- a/dist/testing.js
++++ b/dist/testing.js
+@@ -1580,6 +1580,38 @@ export function createTestHarness(options) {
+                 issueInteractions.set(issueId, list);
+                 return { interaction: resolved, applied: true };
+             },
++            async answerQuestions(issueId, interactionId, input, companyId) {
++                requireCapability(manifest, capabilitySet, "issue.interactions.respond");
++                const parentIssue = issues.get(issueId);
++                if (!isInCompany(parentIssue, companyId)) {
++                    throw new Error(`Issue not found: ${issueId}`);
++                }
++                if (!input.actorUserId) {
++                    throw new Error("actorUserId is required to answer questions on behalf of a board user");
++                }
++                assertActiveHumanMemberCanWrite(companyId, input.actorUserId);
++                const list = issueInteractions.get(issueId) ?? [];
++                const current = list.find((entry) => entry.id === interactionId);
++                if (!current) {
++                    throw new Error(`Interaction not found: ${interactionId}`);
++                }
++                if (current.kind !== "ask_user_questions") {
++                    throw new Error(`Interactions of kind ${current.kind} cannot be answered`);
++                }
++                if (current.status !== "pending") {
++                    return { interaction: current, applied: false };
++                }
++                const answered = {
++                    ...current,
++                    status: "answered",
++                    result: { version: 1, answers: input.answers, summaryMarkdown: input.summaryMarkdown ?? null },
++                    resolvedByUserId: input.actorUserId,
++                    updatedAt: new Date(),
++                };
++                list[list.indexOf(current)] = answered;
++                issueInteractions.set(issueId, list);
++                return { interaction: answered, applied: true };
++            },
+             async listAttachments(issueId, companyId) {
+                 requireCapability(manifest, capabilitySet, "issue.attachments.read");
+                 if (!isInCompany(issues.get(issueId), companyId))
+diff --git a/dist/types.d.ts b/dist/types.d.ts
+index ea927339da43b67cd38eb29a4ab33ba9db28ad93..3c60cdba59cd901e0e87e0df4a48c6b1549466df 100644
+--- a/dist/types.d.ts
++++ b/dist/types.d.ts
+@@ -9,6 +9,7 @@
+  * @see PLUGIN_SPEC.md §29.2 — SDK Versioning
+  */
+ import type { PaperclipPluginManifestV1, PluginStateScopeKind, PluginEventType, PluginToolDeclaration, PluginLauncherDeclaration, Company, Project, Issue, IssueComment, IssueDocument, IssueDocumentSummary, IssueRelationIssueSummary, IssueAssigneeAdapterOverrides, IssueAttachment, IssueThreadInteraction, Approval, SuggestTasksInteraction, AskUserQuestionsInteraction, RequestConfirmationInteraction, RequestCheckboxConfirmationInteraction, CreateIssueThreadInteractionInput, PluginIssueOriginKind, IssueSurfaceVisibility, PluginManagedAgentResolution, PluginManagedProjectResolution, PluginManagedRoutineResolution, PluginManagedSkillResolution, Routine, RoutineRun, Agent, Goal, HumanCompanyMembershipRole, InviteJoinType, MembershipStatus, PermissionKey, PrincipalPermissionGrant, PrincipalType, EnvSecretRefBinding } from "@paperclipai/shared";
++import type { AskUserQuestionsAnswer } from "@paperclipai/shared";
+ import type { PluginPerformActionContext } from "./protocol.js";
+ export type { PaperclipPluginManifestV1, PluginJobDeclaration, PluginWebhookDeclaration, PluginToolDeclaration, PluginEnvironmentDriverDeclaration, PluginEnvironmentTemplateConfigBinding, PluginManagedAgentDeclaration, PluginManagedAgentResolution, PluginManagedProjectDeclaration, PluginManagedProjectResolution, PluginManagedRoutineDeclaration, PluginManagedRoutineResolution, PluginManagedSkillDeclaration, PluginManagedSkillFileDeclaration, PluginManagedSkillResolution, CompanySkill, Routine, RoutineRun, PluginLocalFolderDeclaration, PluginCompanySettings, PluginManagedResourceKind, PluginManagedResourceRef, PluginUiSlotDeclaration, PluginUiDeclaration, PluginLauncherActionDeclaration, PluginLauncherRenderDeclaration, PluginLauncherDeclaration, PluginMinimumHostVersion, PluginDatabaseDeclaration, PluginApiRouteDeclaration, PluginApiRouteCompanyResolution, PluginObjectReferenceRefreshPolicy, PluginObjectReferenceProviderDeclaration, PluginRecord, PluginDatabaseNamespaceRecord, PluginMigrationRecord, PluginConfig, JsonSchema, PluginStatus, PluginCategory, PluginCapability, PluginUiSlotType, PluginUiSlotEntityType, PluginLauncherPlacementZone, PluginLauncherAction, PluginLauncherBounds, PluginLauncherRenderEnvironment, PluginStateScopeKind, PluginJobStatus, PluginJobRunStatus, PluginJobRunTrigger, PluginWebhookDeliveryStatus, PluginDatabaseCoreReadTable, PluginDatabaseMigrationStatus, PluginDatabaseNamespaceMode, PluginDatabaseNamespaceStatus, PluginApiRouteAuthMode, PluginApiRouteCheckoutPolicy, PluginApiRouteMethod, PluginEventType, PluginBridgeErrorCode, Company, Project, Issue, IssueComment, IssueDocument, IssueDocumentSummary, IssueRelationIssueSummary, IssueThreadInteraction, ConnectionIntentInteraction, ConnectionIntentPayload, ConnectionIntentResult, ConnectionIntentSetupOptions, ConnectionRequestResult, ConnectionsSearchResult, SuggestTasksInteraction, AskUserQuestionsInteraction, RequestConfirmationInteraction, RequestCheckboxConfirmationInteraction, CreateIssueThreadInteraction, CreateIssueThreadInteractionInput, PluginIssueOriginKind, IssueSurfaceVisibility, Agent, Goal, HumanCompanyMembershipRole, InviteJoinType, MembershipStatus, PermissionKey, PrincipalPermissionGrant, PrincipalType, EnvSecretRefBinding, } from "@paperclipai/shared";
+ /**
+@@ -1162,7 +1163,7 @@ export interface PluginIssueAttachmentContent {
+  * - `issue.comments.create_human_attributed` for `createComment` calls that pass `actorUserId`
+  * - `issue.interactions.create` for `createInteraction`, `suggestTasks`, `askUserQuestions`, `requestConfirmation`, and `requestCheckboxConfirmation`
+  * - `issue.interactions.read` for `listInteractions`
+- * - `issue.interactions.respond` for `respondInteraction`
++ * - `issue.interactions.respond` for `respondInteraction` and `answerQuestions`
+  * - `issue.attachments.read` for `listAttachments` and `getAttachmentContent`
+  * - `issue.documents.read` for `documents.list` and `documents.get`
+  * - `issue.documents.write` for `documents.upsert` and `documents.delete`
+@@ -1307,6 +1308,32 @@ export interface PluginIssuesClient {
+         interaction: IssueThreadInteraction;
+         applied: boolean;
+     }>;
++    /**
++     * Answer a pending `ask_user_questions` interaction on behalf of a paired
++     * board user. Requires `issue.interactions.respond`.
++     *
++     * The host runs the same checks as `respondInteraction`: `actorUserId` must
++     * be an active, non-viewer human member of the issue's company, and the
++     * interaction must belong to the issue. The host then validates `answers`
++     * as the web app's respond route does, applies the resolver-audience
++     * (addressee) policy, and resumes or wakes the asking agent through the
++     * durable question-response delivery.
++     *
++     * Returns `applied: false` without a change when the interaction is no
++     * longer pending (idempotent replays). Other kinds throw; resolve them with
++     * `respondInteraction`.
++     *
++     * Added by the paperclip-linear patch (DIL-1149); needs a host with the
++     * matching server patch.
++     */
++    answerQuestions(issueId: string, interactionId: string, input: {
++        answers: AskUserQuestionsAnswer[];
++        summaryMarkdown?: string | null;
++        actorUserId?: string;
++    }, companyId: string): Promise<{
++        interaction: IssueThreadInteraction;
++        applied: boolean;
++    }>;
+     /** List attachment metadata for an issue. Requires `issue.attachments.read`. */
+     listAttachments(issueId: string, companyId: string): Promise<IssueAttachment[]>;
+     /**
+diff --git a/dist/worker-rpc-host.js b/dist/worker-rpc-host.js
+index 0dd2bd9823a7fa0dfaf8f6b742b508d8da63961e..478c77706932285b6ab64b9cb141562b7abf38ee 100644
+--- a/dist/worker-rpc-host.js
++++ b/dist/worker-rpc-host.js
+@@ -730,6 +730,16 @@ export function startWorkerRpcHost(options) {
+                         reason: input.reason,
+                     });
+                 },
++                async answerQuestions(issueId, interactionId, input, companyId) {
++                    return callHost("issues.answerQuestions", {
++                        issueId,
++                        interactionId,
++                        companyId,
++                        answers: input.answers,
++                        summaryMarkdown: input.summaryMarkdown,
++                        actorUserId: input.actorUserId,
++                    });
++                },
+                 async listAttachments(issueId, companyId) {
+                     return callHost("issues.listAttachments", { issueId, companyId });
+                 },

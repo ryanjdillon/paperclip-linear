@@ -1,0 +1,482 @@
+From ebdcaafcd57ed1bfc2dd284373a476c1b430a136 Mon Sep 17 00:00:00 2001
+From: "Ryan J. Dillon" <ryanjamesdillon@gmail.com>
+Date: Fri, 11 Dec 2026 02:32:02 +0100
+Subject: [PATCH] feat(plugin-sdk): let plugins answer ask_user_questions cards
+
+Plugins can accept or reject decision cards through
+ctx.issues.respondInteraction, but an ask_user_questions card returns
+422 there, and the answerQuestions service is not exposed to plugins.
+
+Add ctx.issues.answerQuestions(issueId, interactionId, input, companyId)
+and the issues.answerQuestions host method, gated on the existing
+issue.interactions.respond capability. The host runs the same checks as
+respondInteraction (active non-viewer human member, interaction on the
+issue, idempotent replay when not pending) and the respond route's body
+and native-runtime validation. The service applies the resolver-audience
+policy and queues the durable question-response delivery that resumes or
+wakes the asking agent.
+---
+ .../plugins/sdk/src/host-client-factory.ts    |   5 +
+ packages/plugins/sdk/src/protocol.ts          |  17 +++
+ packages/plugins/sdk/src/testing.ts           |  32 +++++
+ packages/plugins/sdk/src/types.ts             |  24 +++-
+ packages/plugins/sdk/src/worker-rpc-host.ts   |  17 +++
+ .../sdk/tests/host-client-factory.test.ts     |  28 +++++
+ .../plugin-orchestration-apis.test.ts         | 110 ++++++++++++++++++
+ server/src/services/plugin-host-services.ts   |  68 ++++++++++-
+ 8 files changed, 298 insertions(+), 3 deletions(-)
+
+diff --git a/packages/plugins/sdk/src/host-client-factory.ts b/packages/plugins/sdk/src/host-client-factory.ts
+index f1bba9f..1358d37 100644
+--- a/packages/plugins/sdk/src/host-client-factory.ts
++++ b/packages/plugins/sdk/src/host-client-factory.ts
+@@ -253,6 +253,7 @@ export interface HostServices {
+     createInteraction(params: WorkerToHostMethods["issues.createInteraction"][0]): Promise<WorkerToHostMethods["issues.createInteraction"][1]>;
+     listInteractions(params: WorkerToHostMethods["issues.listInteractions"][0]): Promise<WorkerToHostMethods["issues.listInteractions"][1]>;
+     respondInteraction(params: WorkerToHostMethods["issues.respondInteraction"][0]): Promise<WorkerToHostMethods["issues.respondInteraction"][1]>;
++    answerQuestions(params: WorkerToHostMethods["issues.answerQuestions"][0]): Promise<WorkerToHostMethods["issues.answerQuestions"][1]>;
+     listAttachments(params: WorkerToHostMethods["issues.listAttachments"][0]): Promise<WorkerToHostMethods["issues.listAttachments"][1]>;
+     getAttachmentContent(params: WorkerToHostMethods["issues.getAttachmentContent"][0]): Promise<WorkerToHostMethods["issues.getAttachmentContent"][1]>;
+   };
+@@ -480,6 +481,7 @@ const METHOD_CAPABILITY_MAP: Record<WorkerToHostMethodName, PluginCapability | n
+   "issues.createInteraction": "issue.interactions.create",
+   "issues.listInteractions": "issue.interactions.read",
+   "issues.respondInteraction": "issue.interactions.respond",
++  "issues.answerQuestions": "issue.interactions.respond",
+   "issues.listAttachments": "issue.attachments.read",
+   "issues.getAttachmentContent": "issue.attachments.read",
+
+@@ -964,6 +966,9 @@ export function createHostClientHandlers(
+     "issues.respondInteraction": gated("issues.respondInteraction", async (params) => {
+       return services.issues.respondInteraction(params);
+     }),
++    "issues.answerQuestions": gated("issues.answerQuestions", async (params) => {
++      return services.issues.answerQuestions(params);
++    }),
+     "issues.listAttachments": gated("issues.listAttachments", async (params) => {
+       return services.issues.listAttachments(params);
+     }),
+diff --git a/packages/plugins/sdk/src/protocol.ts b/packages/plugins/sdk/src/protocol.ts
+index 0ad0814..e51c9d4 100644
+--- a/packages/plugins/sdk/src/protocol.ts
++++ b/packages/plugins/sdk/src/protocol.ts
+@@ -36,6 +36,7 @@ import type {
+   IssueAttachment,
+   IssueThreadInteraction,
+   CreateIssueThreadInteractionInput,
++  AskUserQuestionsAnswer,
+   Approval,
+   PluginManagedAgentResolution,
+   PluginManagedProjectResolution,
+@@ -2105,6 +2106,22 @@ export interface WorkerToHostMethods {
+     },
+     result: { interaction: IssueThreadInteraction; applied: boolean },
+   ];
++  "issues.answerQuestions": [
++    params: {
++      issueId: string;
++      interactionId: string;
++      companyId: string;
++      /** One entry per answered question, as the web app's respond route takes them. */
++      answers: AskUserQuestionsAnswer[];
++      summaryMarkdown?: string | null;
++      /**
++       * Active human company member the answers are attributed to. Required,
++       * with the same host-side re-verification as `issues.respondInteraction`.
++       */
++      actorUserId?: string;
++    },
++    result: { interaction: IssueThreadInteraction; applied: boolean },
++  ];
+   "issues.listAttachments": [
+     params: { issueId: string; companyId: string },
+     result: IssueAttachment[],
+diff --git a/packages/plugins/sdk/src/testing.ts b/packages/plugins/sdk/src/testing.ts
+index eb496ad..6c8c4f9 100644
+--- a/packages/plugins/sdk/src/testing.ts
++++ b/packages/plugins/sdk/src/testing.ts
+@@ -1883,6 +1883,38 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
+         issueInteractions.set(issueId, list);
+         return { interaction: resolved, applied: true };
+       },
++      async answerQuestions(issueId, interactionId, input, companyId) {
++        requireCapability(manifest, capabilitySet, "issue.interactions.respond");
++        const parentIssue = issues.get(issueId);
++        if (!isInCompany(parentIssue, companyId)) {
++          throw new Error(`Issue not found: ${issueId}`);
++        }
++        if (!input.actorUserId) {
++          throw new Error("actorUserId is required to answer questions on behalf of a board user");
++        }
++        assertActiveHumanMemberCanWrite(companyId, input.actorUserId);
++        const list = issueInteractions.get(issueId) ?? [];
++        const current = list.find((entry) => entry.id === interactionId);
++        if (!current) {
++          throw new Error(`Interaction not found: ${interactionId}`);
++        }
++        if (current.kind !== "ask_user_questions") {
++          throw new Error(`Interactions of kind ${current.kind} cannot be answered`);
++        }
++        if (current.status !== "pending") {
++          return { interaction: current, applied: false };
++        }
++        const answered: IssueThreadInteraction = {
++          ...current,
++          status: "answered",
++          result: { version: 1, answers: input.answers, summaryMarkdown: input.summaryMarkdown ?? null },
++          resolvedByUserId: input.actorUserId,
++          updatedAt: new Date(),
++        } as IssueThreadInteraction;
++        list[list.indexOf(current)] = answered;
++        issueInteractions.set(issueId, list);
++        return { interaction: answered, applied: true };
++      },
+       async listAttachments(issueId, companyId) {
+         requireCapability(manifest, capabilitySet, "issue.attachments.read");
+         if (!isInCompany(issues.get(issueId), companyId)) return [];
+diff --git a/packages/plugins/sdk/src/types.ts b/packages/plugins/sdk/src/types.ts
+index 9555522..2914e8a 100644
+--- a/packages/plugins/sdk/src/types.ts
++++ b/packages/plugins/sdk/src/types.ts
+@@ -33,6 +33,7 @@ import type {
+   ConnectionsSearchResult,
+   Approval,
+   SuggestTasksInteraction,
++  AskUserQuestionsAnswer,
+   AskUserQuestionsInteraction,
+   RequestConfirmationInteraction,
+   RequestCheckboxConfirmationInteraction,
+@@ -1466,7 +1467,7 @@ export interface PluginIssueAttachmentContent {
+  * - `issue.comments.create_human_attributed` for `createComment` calls that pass `actorUserId`
+  * - `issue.interactions.create` for `createInteraction`, `suggestTasks`, `askUserQuestions`, `requestConfirmation`, and `requestCheckboxConfirmation`
+  * - `issue.interactions.read` for `listInteractions`
+- * - `issue.interactions.respond` for `respondInteraction`
++ * - `issue.interactions.respond` for `respondInteraction` and `answerQuestions`
+  * - `issue.attachments.read` for `listAttachments` and `getAttachmentContent`
+  * - `issue.documents.read` for `documents.list` and `documents.get`
+  * - `issue.documents.write` for `documents.upsert` and `documents.delete`
+@@ -1650,6 +1651,27 @@ export interface PluginIssuesClient {
+     input: { action: "accept" | "reject"; actorUserId?: string; reason?: string | null },
+     companyId: string,
+   ): Promise<{ interaction: IssueThreadInteraction; applied: boolean }>;
++  /**
++   * Answer a pending `ask_user_questions` interaction on behalf of a paired
++   * board user. Requires `issue.interactions.respond`.
++   *
++   * The host runs the same checks as `respondInteraction`: `actorUserId` must
++   * be an active, non-viewer human member of the issue's company, and the
++   * interaction must belong to the issue. The host then validates `answers`
++   * as the web app's respond route does, applies the resolver-audience
++   * (addressee) policy, and resumes or wakes the asking agent through the
++   * durable question-response delivery.
++   *
++   * Returns `applied: false` without a change when the interaction is no
++   * longer pending (idempotent replays). Other kinds throw; resolve them with
++   * `respondInteraction`.
++   */
++  answerQuestions(
++    issueId: string,
++    interactionId: string,
++    input: { answers: AskUserQuestionsAnswer[]; summaryMarkdown?: string | null; actorUserId?: string },
++    companyId: string,
++  ): Promise<{ interaction: IssueThreadInteraction; applied: boolean }>;
+   /** List attachment metadata for an issue. Requires `issue.attachments.read`. */
+   listAttachments(issueId: string, companyId: string): Promise<IssueAttachment[]>;
+   /**
+diff --git a/packages/plugins/sdk/src/worker-rpc-host.ts b/packages/plugins/sdk/src/worker-rpc-host.ts
+index ec3f1ff..0ff0728 100644
+--- a/packages/plugins/sdk/src/worker-rpc-host.ts
++++ b/packages/plugins/sdk/src/worker-rpc-host.ts
+@@ -3,6 +3,7 @@ import { workspaceProviderBindingSchema } from "@paperclipai/shared";
+ import { pluginWorkspaceParamsSchema, parseWorkspaceProviderResult } from "./workspace-provider.js";
+ import { environmentTaskOperationSchema, parseEnvironmentTaskResult, type PluginEnvironmentTaskParams } from "./environment-tasks.js";
+ import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
++import type { AskUserQuestionsAnswer } from "@paperclipai/shared";
+ import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
+ import { environmentCreationCleanupErrorData } from "./environment-creation-cleanup.js";
+ import { environmentSyncErrorData, withEnvironmentSyncErrorCapture } from "./environment-sync-error.js";
+@@ -1073,6 +1074,22 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
+           });
+         },
+
++        async answerQuestions(
++          issueId: string,
++          interactionId: string,
++          input: { answers: AskUserQuestionsAnswer[]; summaryMarkdown?: string | null; actorUserId?: string },
++          companyId: string,
++        ) {
++          return callHost("issues.answerQuestions", {
++            issueId,
++            interactionId,
++            companyId,
++            answers: input.answers,
++            summaryMarkdown: input.summaryMarkdown,
++            actorUserId: input.actorUserId,
++          });
++        },
++
+         async listAttachments(issueId: string, companyId: string) {
+           return callHost("issues.listAttachments", { issueId, companyId });
+         },
+diff --git a/packages/plugins/sdk/tests/host-client-factory.test.ts b/packages/plugins/sdk/tests/host-client-factory.test.ts
+index b30ffeb..3f6c731 100644
+--- a/packages/plugins/sdk/tests/host-client-factory.test.ts
++++ b/packages/plugins/sdk/tests/host-client-factory.test.ts
+@@ -343,6 +343,34 @@ describe("createHostClientHandlers capability gating for LOOA-641 methods", () =
+     expect(respondInteraction).toHaveBeenCalledOnce();
+   });
+
++  it("gates issues.answerQuestions on issue.interactions.respond", async () => {
++    const answerQuestions = vi.fn(async () => ({ interaction: { id: "i" }, applied: true }));
++    const services = { issues: { answerQuestions } } as unknown as HostServices;
++    const params = {
++      issueId: "issue-a",
++      interactionId: "int-a",
++      companyId: "company-a",
++      answers: [{ questionId: "q1", optionIds: ["yes"] }],
++      actorUserId: "user-a",
++    };
++    const denied = createHostClientHandlers({
++      pluginId: "paperclip.test",
++      capabilities: ["issue.interactions.read", "issue.interactions.create"],
++      services,
++    });
++    await expect(denied["issues.answerQuestions"](params, context)).rejects.toBeInstanceOf(CapabilityDeniedError);
++    expect(answerQuestions).not.toHaveBeenCalled();
++
++    const allowed = createHostClientHandlers({
++      pluginId: "paperclip.test",
++      capabilities: ["issue.interactions.respond"],
++      services,
++    });
++    await expect(allowed["issues.answerQuestions"](params, context))
++      .resolves.toEqual({ interaction: { id: "i" }, applied: true });
++    expect(answerQuestions).toHaveBeenCalledWith(params);
++  });
++
+   it("denies approvals.decide without approvals.respond", async () => {
+     const decide = vi.fn(async () => ({ approval: { id: "a" }, applied: true }));
+     const services = { approvals: { decide } } as unknown as HostServices;
+diff --git a/server/src/__tests__/plugin-orchestration-apis.test.ts b/server/src/__tests__/plugin-orchestration-apis.test.ts
+index 2554586..01e8cf5 100644
+--- a/server/src/__tests__/plugin-orchestration-apis.test.ts
++++ b/server/src/__tests__/plugin-orchestration-apis.test.ts
+@@ -21,6 +21,7 @@ import {
+   issueAttachments,
+   issueComments,
+   issueDocuments,
++  issueQuestionResponseDeliveries,
+   issueRelations,
+   issueThreadInteractions,
+   issues,
+@@ -1101,6 +1102,115 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
+     },
+   );
+
++  async function seedQuestionCard(companyId: string, issueId: string, overrides: Partial<typeof issueThreadInteractions.$inferInsert> = {}) {
++    return seedInteraction(companyId, issueId, {
++      kind: "ask_user_questions",
++      continuationPolicy: "wake_assignee",
++      payload: {
++        version: 1,
++        questions: [{
++          id: "q1",
++          prompt: "Ship it?",
++          selectionMode: "single",
++          required: true,
++          options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
++        }],
++      } as never,
++      ...overrides,
++    });
++  }
++
++  async function seedMember(companyId: string, membershipRole: "owner" | "operator" | "viewer" = "owner") {
++    const userId = randomUUID();
++    await db.insert(companyMemberships).values({
++      companyId, principalType: "user", principalId: userId, status: "active", membershipRole,
++    });
++    return userId;
++  }
++
++  it("answerQuestions answers a pending card and queues the question-response delivery", async () => {
++    const { companyId, agentId } = await seedCompanyAndAgent();
++    const ownerUserId = await seedMember(companyId);
++    const issueId = randomUUID();
++    await db.insert(issues).values({
++      id: issueId, companyId, title: "Question", status: "in_progress", priority: "medium", assigneeAgentId: agentId,
++    });
++    const interactionId = await seedQuestionCard(companyId, issueId);
++    const services = buildHostServices(db, "plugin-record-id", "paperclip.gateway", createEventBusStub());
++
++    const result = await services.issues.answerQuestions({
++      issueId, interactionId, companyId, actorUserId: ownerUserId,
++      answers: [{ questionId: "q1", optionIds: ["yes"] }],
++    });
++
++    expect(result.applied).toBe(true);
++    expect(result.interaction).toMatchObject({ id: interactionId, status: "answered" });
++    const [row] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId));
++    expect(row).toMatchObject({ status: "answered", resolvedByUserId: ownerUserId });
++    expect(row?.result).toMatchObject({ answers: [{ questionId: "q1", optionIds: ["yes"] }] });
++    // The durable delivery is what resumes or wakes the asking agent.
++    const deliveries = await db.select().from(issueQuestionResponseDeliveries)
++      .where(eq(issueQuestionResponseDeliveries.interactionId, interactionId));
++    expect(deliveries).toHaveLength(1);
++    const activity = await db.select().from(activityLog).where(eq(activityLog.action, "issue.thread_interaction_answered"));
++    expect(activity).toHaveLength(1);
++  });
++
++  it("answerQuestions fails closed without an active, non-viewer member", async () => {
++    const { companyId } = await seedCompanyAndAgent();
++    const viewerUserId = await seedMember(companyId, "viewer");
++    const issueId = randomUUID();
++    await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", priority: "medium" });
++    const interactionId = await seedQuestionCard(companyId, issueId);
++    const services = buildHostServices(db, "plugin-record-id", "paperclip.gateway", createEventBusStub());
++    const answers = [{ questionId: "q1", optionIds: ["yes"] }];
++
++    await expect(services.issues.answerQuestions({ issueId, interactionId, companyId, answers }))
++      .rejects.toThrow("actorUserId is required");
++    await expect(services.issues.answerQuestions({ issueId, interactionId, companyId, answers, actorUserId: randomUUID() }))
++      .rejects.toThrow("is not an active human member");
++    await expect(services.issues.answerQuestions({ issueId, interactionId, companyId, answers, actorUserId: viewerUserId }))
++      .rejects.toThrow("viewer (read-only) access");
++    const [row] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId));
++    expect(row?.status).toBe("pending");
++  });
++
++  it("answerQuestions rejects other kinds and invalid answers, and leaves the card pending", async () => {
++    const { companyId } = await seedCompanyAndAgent();
++    const ownerUserId = await seedMember(companyId);
++    const issueId = randomUUID();
++    await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", priority: "medium" });
++    const confirmationId = await seedInteraction(companyId, issueId);
++    const questionId = await seedQuestionCard(companyId, issueId);
++    const services = buildHostServices(db, "plugin-record-id", "paperclip.gateway", createEventBusStub());
++
++    await expect(services.issues.answerQuestions({
++      issueId, interactionId: confirmationId, companyId, actorUserId: ownerUserId,
++      answers: [{ questionId: "q1", optionIds: ["yes"] }],
++    })).rejects.toThrow("cannot be answered");
++    await expect(services.issues.answerQuestions({
++      issueId, interactionId: questionId, companyId, actorUserId: ownerUserId,
++      answers: [{ questionId: "", optionIds: ["yes"] }],
++    })).rejects.toThrow();
++    const rows = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
++    expect(rows.map((row) => row.status)).toEqual(["pending", "pending"]);
++  });
++
++  it("answerQuestions converges (applied:false) when the card is already answered", async () => {
++    const { companyId } = await seedCompanyAndAgent();
++    const ownerUserId = await seedMember(companyId);
++    const issueId = randomUUID();
++    await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", priority: "medium" });
++    const interactionId = await seedQuestionCard(companyId, issueId, { status: "answered" });
++    const services = buildHostServices(db, "plugin-record-id", "paperclip.gateway", createEventBusStub());
++    const result = await services.issues.answerQuestions({
++      issueId, interactionId, companyId, actorUserId: ownerUserId,
++      answers: [{ questionId: "q1", optionIds: ["no"] }],
++    });
++    expect(result.applied).toBe(false);
++    expect(result.interaction).toMatchObject({ id: interactionId, status: "answered" });
++  });
++
+   it("respondInteraction converges (applied:false) when the interaction is already resolved", async () => {
+     const { companyId, agentId } = await seedCompanyAndAgent();
+     const humanUserId = randomUUID();
+diff --git a/server/src/services/plugin-host-services.ts b/server/src/services/plugin-host-services.ts
+index 1c70300..6b6d9a5 100644
+--- a/server/src/services/plugin-host-services.ts
++++ b/server/src/services/plugin-host-services.ts
+@@ -33,14 +33,15 @@ import type {
+   PluginIssueOrchestrationSummary,
+   PluginExecutionWorkspaceMetadata,
+ } from "@paperclipai/plugin-sdk";
+-import type { CreateIssueThreadInteraction, InviteJoinType, IssueDocumentSummary, IssueRelationIssueSummary, PermissionKey, PrincipalType } from "@paperclipai/shared";
+-import { pluginOperationIssueOriginKind } from "@paperclipai/shared";
++import type { AskUserQuestionsInteraction, CreateIssueThreadInteraction, InviteJoinType, IssueDocumentSummary, IssueRelationIssueSummary, PermissionKey, PrincipalType } from "@paperclipai/shared";
++import { pluginOperationIssueOriginKind, respondIssueThreadInteractionSchema } from "@paperclipai/shared";
+ import { companyService } from "./companies.js";
+ import { agentService } from "./agents.js";
+ import { projectService } from "./projects.js";
+ import { executionWorkspaceService } from "./execution-workspaces.js";
+ import { issueService } from "./issues.js";
+ import { issueThreadInteractionService } from "./issue-thread-interactions.js";
++import { validateNativeQuestionResponseInput } from "./native-runtime/native-question-bridge.js";
+ import { goalService } from "./goals.js";
+ import { documentService } from "./documents.js";
+ import { heartbeatService } from "./heartbeat.js";
+@@ -2854,6 +2855,69 @@ export function buildHostServices(
+
+         return { interaction: resolved as any, applied: true };
+       },
++      async answerQuestions(params) {
++        const companyId = ensureCompanyId(params.companyId);
++        await ensurePluginAvailableForCompany(companyId);
++        const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
++        // The same board-user bar as respondInteraction: the host re-verifies
++        // the paired user and never trusts the plugin-supplied identity.
++        if (!params.actorUserId) {
++          throw new Error("actorUserId is required to answer questions on behalf of a board user");
++        }
++        await requireActiveHumanMember(companyId, params.actorUserId);
++        // Parity with the web app's respond route: only the conversation owner
++        // answers the cards of a chat issue.
++        if (issue.conversationAgentId && params.actorUserId !== issue.conversationUserId) {
++          throw new Error("Only the conversation owner can respond to chat interactions");
++        }
++
++        const current = await interactions.getById(params.interactionId);
++        if (!current || current.issueId !== issue.id || current.companyId !== companyId) {
++          throw new Error(`Interaction "${params.interactionId}" not found for this issue`);
++        }
++        if (current.kind !== "ask_user_questions") {
++          throw new Error(`Interactions of kind ${current.kind} cannot be answered; use respondInteraction`);
++        }
++        // Idempotent replay, as in respondInteraction.
++        if (current.status !== "pending") {
++          return { interaction: current as any, applied: false };
++        }
++
++        // The respond route's body validation, then its native-runtime check.
++        const input = respondIssueThreadInteractionSchema.parse({
++          answers: params.answers,
++          summaryMarkdown: params.summaryMarkdown ?? null,
++        });
++        await validateNativeQuestionResponseInput(current as AskUserQuestionsInteraction, input);
++        // answerQuestions applies the resolver-audience (addressee) policy and
++        // the pending, closed-issue and run-write checks under a row lock.
++        const answered = await interactions.answerQuestions(
++          { id: issue.id, companyId, status: issue.status },
++          params.interactionId,
++          input,
++          { userId: params.actorUserId },
++        );
++
++        await logPluginActivity({
++          companyId,
++          action: "issue.thread_interaction_answered",
++          entityType: "issue",
++          entityId: issue.id,
++          actor: { actorUserId: params.actorUserId },
++          details: {
++            identifier: issue.identifier,
++            interactionId: answered.id,
++            interactionKind: answered.kind,
++            interactionStatus: answered.status,
++            answeredQuestionCount: input.answers.length,
++          },
++        });
++
++        // No direct wakeup here: answerQuestions queued a question-response
++        // delivery in its transaction, and the durable delivery worker resumes
++        // or wakes the asking agent, as for an answer from the web app.
++        return { interaction: answered as any, applied: true };
++      },
+       async listAttachments(params) {
+         const companyId = ensureCompanyId(params.companyId);
+         await ensurePluginAvailableForCompany(companyId);
+--
+2.54.0
+

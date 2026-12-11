@@ -10,3 +10,6 @@ allowBuilds:
 # vite pins an esbuild with a low-severity advisory (GHSA-g7r4-m6w7-qqqr).
 overrides:
   esbuild: ^0.28.2
+
+patchedDependencies:
+  '@paperclipai/plugin-sdk@2026.1117.0': patches/@paperclipai__plugin-sdk@2026.1117.0.patch

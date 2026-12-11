@@ -2,7 +2,8 @@
 # /opt/paperclip-plugins/paperclip-linear, and the SSH sandbox provider at
 # /opt/paperclip-plugins/sandbox-ssh. Pinned to the Paperclip release the
 # plugin is tested against; upgrade the base image, the SDK pins in
-# plugins/linear/package.json, and the version in the LABEL together.
+# plugins/linear/package.json, the version in the LABEL, and the patches in
+# patches/ (docs/paperclip-patches.md) together.
 
 # The build stage runs on the build machine's own architecture: its output is
 # plain JavaScript, so the final multi-arch image needs no emulation.
@@ -12,6 +13,8 @@ RUN corepack enable
 # The workspace manifests first, so the install layer is cached until a
 # dependency changes. Only the Linear plugin and the packages it uses install.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+# pnpm applies the plugin SDK patch (patchedDependencies) at install.
+COPY patches/@paperclipai__plugin-sdk@2026.1117.0.patch ./patches/
 COPY packages/shared/package.json ./packages/shared/
 COPY plugins/linear/package.json ./plugins/linear/
 RUN corepack prepare --activate && pnpm install --frozen-lockfile --filter @ryanjdillon/paperclip-linear...
@@ -23,6 +26,15 @@ FROM ghcr.io/paperclipai/paperclip:2026.1117.0@sha256:bdf38d10544dc6c831e16dc027
 LABEL org.opencontainers.image.source="https://github.com/ryanjdillon/paperclip-linear" \
       org.opencontainers.image.description="Paperclip 2026.1117.0 with the paperclip-linear and sandbox-ssh plugins" \
       org.opencontainers.image.licenses="MIT"
+# Patch the prebuilt Paperclip runtime (docs/paperclip-patches.md). The
+# script checks the target files against SHA256SUMS, applies each patch with
+# git apply, and checks the result parses; the verify script then calls the
+# patched host handlers. Any mismatch fails the build.
+COPY patches/paperclip-image /tmp/paperclip-patches
+COPY scripts/apply-paperclip-patches.sh scripts/verify-paperclip-patches.mjs /tmp/paperclip-patches/bin/
+RUN sh /tmp/paperclip-patches/bin/apply-paperclip-patches.sh /tmp/paperclip-patches /app \
+ && node /tmp/paperclip-patches/bin/verify-paperclip-patches.mjs /app/server/dist-runtime \
+ && rm -rf /tmp/paperclip-patches
 # The worker bundle is self-contained, so the plugin needs only its manifest
 # package and dist/. Root-owned and read-only to the runtime user.
 COPY plugins/linear/package.json /opt/paperclip-plugins/paperclip-linear/package.json

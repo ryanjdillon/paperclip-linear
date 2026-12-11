@@ -14,6 +14,9 @@ on:
       - packages/*/package.json
       - plugins/*/package.json
       - plugins/*/esbuild.config.mjs
+      - patches/**
+      - scripts/apply-paperclip-patches.sh
+      - scripts/verify-paperclip-patches.mjs
       - .github/workflows/image.yml
 
 permissions:

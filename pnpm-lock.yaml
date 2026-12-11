@@ -184,6 +184,9 @@ settings:
 overrides:
   esbuild: ^0.28.2
 
+patchedDependencies:
+  '@paperclipai/plugin-sdk@2026.1117.0': d9793fea902996cbdd31e0d24fc990512820c70559a5fd2e1254308b4b746a93
+
 importers:
 
   .:
@@ -218,7 +221,7 @@ importers:
     devDependencies:
       '@paperclipai/plugin-sdk':
         specifier: 2026.1117.0
-        version: 2026.1117.0(react@19.3.1)
+        version: 2026.1117.0(patch_hash=d9793fea902996cbdd31e0d24fc990512820c70559a5fd2e1254308b4b746a93)(react@19.3.1)
       '@paperclipai/shared':
         specifier: 2026.1117.0
         version: 2026.1117.0
@@ -875,7 +878,7 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.2
       '@jridgewell/sourcemap-codec': 1.6.0
 
-  '@paperclipai/plugin-sdk@2026.1117.0(react@19.3.1)':
+  '@paperclipai/plugin-sdk@2026.1117.0(patch_hash=d9793fea902996cbdd31e0d24fc990512820c70559a5fd2e1254308b4b746a93)(react@19.3.1)':
     dependencies:
       '@paperclipai/shared': 2026.1117.0
       zod: 4.6.7

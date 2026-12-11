@@ -1,0 +1,90 @@
+Plugin host: issues.answerQuestions (DIL-1149)
+
+Target: ghcr.io/paperclipai/paperclip:2026.1117.0
+  @sha256:bdf38d10544dc6c831e16dc027f23ad586353ef3be1a1b2c6979e63b956aceb1
+Applies in /app to the esbuild runtime bundle that the image runs
+(node server/dist-runtime/index.mjs). SHA256SUMS pins the unpatched files.
+Source form and tests: patches/upstream/0001-plugin-answer-questions.patch.
+
+diff --git a/server/dist-runtime/chunk-6AEAELMW.mjs b/server/dist-runtime/chunk-6AEAELMW.mjs
+index 06df462..122a2ac 100644
+--- a/server/dist-runtime/chunk-6AEAELMW.mjs
++++ b/server/dist-runtime/chunk-6AEAELMW.mjs
+@@ -19163,6 +19163,7 @@ var METHOD_CAPABILITY_MAP = {
+   "issues.createInteraction": "issue.interactions.create",
+   "issues.listInteractions": "issue.interactions.read",
+   "issues.respondInteraction": "issue.interactions.respond",
++  "issues.answerQuestions": "issue.interactions.respond",
+   "issues.listAttachments": "issue.attachments.read",
+   "issues.getAttachmentContent": "issue.attachments.read",
+   // Approvals
+@@ -19526,6 +19527,9 @@ function createHostClientHandlers(options) {
+     "issues.respondInteraction": gated("issues.respondInteraction", async (params) => {
+       return services.issues.respondInteraction(params);
+     }),
++    "issues.answerQuestions": gated("issues.answerQuestions", async (params) => {
++      return services.issues.answerQuestions(params);
++    }),
+     "issues.listAttachments": gated("issues.listAttachments", async (params) => {
+       return services.issues.listAttachments(params);
+     }),
+diff --git a/server/dist-runtime/server.mjs b/server/dist-runtime/server.mjs
+index 4be64d5..6158186 100644
+--- a/server/dist-runtime/server.mjs
++++ b/server/dist-runtime/server.mjs
+@@ -143537,6 +143537,55 @@ function buildHostServices(db, pluginId, pluginKey, eventBus, notifyWorker, opti
+         });
+         return { interaction: resolved, applied: true };
+       },
++      // ryanjdillon/paperclip-linear patch 0001 (DIL-1149): issues.answerQuestions
++      async answerQuestions(params) {
++        const companyId = ensureCompanyId(params.companyId);
++        await ensurePluginAvailableForCompany(companyId);
++        const issue = requireInCompany("Issue", await issues2.getById(params.issueId), companyId);
++        if (!params.actorUserId) {
++          throw new Error("actorUserId is required to answer questions on behalf of a board user");
++        }
++        await requireActiveHumanMember(companyId, params.actorUserId);
++        if (issue.conversationAgentId && params.actorUserId !== issue.conversationUserId) {
++          throw new Error("Only the conversation owner can respond to chat interactions");
++        }
++        const current = await interactions.getById(params.interactionId);
++        if (!current || current.issueId !== issue.id || current.companyId !== companyId) {
++          throw new Error(`Interaction "${params.interactionId}" not found for this issue`);
++        }
++        if (current.kind !== "ask_user_questions") {
++          throw new Error(`Interactions of kind ${current.kind} cannot be answered; use respondInteraction`);
++        }
++        if (current.status !== "pending") {
++          return { interaction: current, applied: false };
++        }
++        const input = respondIssueThreadInteractionSchema.parse({
++          answers: params.answers,
++          summaryMarkdown: params.summaryMarkdown ?? null
++        });
++        await validateNativeQuestionResponseInput(current, input);
++        const answered = await interactions.answerQuestions(
++          { id: issue.id, companyId, status: issue.status },
++          params.interactionId,
++          input,
++          { userId: params.actorUserId }
++        );
++        await logPluginActivity({
++          companyId,
++          action: "issue.thread_interaction_answered",
++          entityType: "issue",
++          entityId: issue.id,
++          actor: { actorUserId: params.actorUserId },
++          details: {
++            identifier: issue.identifier,
++            interactionId: answered.id,
++            interactionKind: answered.kind,
++            interactionStatus: answered.status,
++            answeredQuestionCount: input.answers.length
++          }
++        });
++        return { interaction: answered, applied: true };
++      },
+       async listAttachments(params) {
+         const companyId = ensureCompanyId(params.companyId);
+         await ensurePluginAvailableForCompany(companyId);
