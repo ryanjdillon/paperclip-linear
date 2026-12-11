@@ -1,6 +1,7 @@
 import type { Issue, IssueComment } from "@paperclipai/plugin-sdk";
 import { isOwnerQuestion } from "./cards.js";
 import { leadForAgent } from "./config.js";
+import { dropDecisions, enqueue } from "./queue.js";
 import { openCards, relayComment, sendOwnerQuestionResolved, syncCards, syncOwnerQuestion, type RelayDeps } from "./relay.js";
 import { sinceKey } from "./state.js";
 
@@ -38,7 +39,7 @@ export async function reconcileCompany(deps: RelayDeps): Promise<ReconcileReport
     if (outcome === "sent") report.comments++;
     if (outcome === "failed" || outcome === "rejected") report.failed++;
   };
-  const addCards = (r: { sent: number; resolved: number; failed: number }) => {
+  const addCards = (r: { sent: number; resolved: number; failed: number; queued: number }) => {
     report.cards += r.sent;
     report.resolved += r.resolved;
     report.failed += r.failed;
@@ -78,6 +79,7 @@ export async function reconcileCompany(deps: RelayDeps): Promise<ReconcileReport
     if (card.interactionId === null) {
       const issue = await ctx.issues.get(card.issueId, companyId);
       if (!issue) {
+        await dropDecisions(deps, card.issueId, null);
         const outcome = await sendOwnerQuestionResolved(deps, card.issueId, "deleted");
         if (outcome === "sent") report.resolved++;
         continue;
@@ -89,6 +91,9 @@ export async function reconcileCompany(deps: RelayDeps): Promise<ReconcileReport
       addCards(await syncCards(deps, card.issueId));
     }
   }
+
+  // An active queue whose current decision did not reach Hermes sends it again.
+  for (const lead of config.queueLeads) await enqueue(deps, lead, []);
   return report;
 }
 

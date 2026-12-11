@@ -1,10 +1,14 @@
-import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
+import type { PluginContext } from "@paperclipai/plugin-sdk";
 import type { AskUserQuestionsAnswer, IssueThreadInteraction } from "@paperclipai/shared";
 import { recordOnce } from "@ryanjdillon/paperclip-shared";
+import { answerComment, answerCommentOnce, ownerComment, wakeAsker } from "./answers.js";
 import { interactionView, isAddressedToOwner, isOpen, isOwnerQuestion, ownerQuestionView, type CardView } from "./cards.js";
 import type { MatrixConfig } from "./config.js";
-import { markOwnComment, sendCardResolved, sendOwnerQuestionResolved, type RelayDeps } from "./relay.js";
-import { answerStepKey, answerWakesKey, matrixEventKey, sentKey } from "./state.js";
+import { answerDecision, dropDecisions, hasQueue, pauseQueue, resumeQueue } from "./queue.js";
+import { sendCardResolved, sendOwnerQuestionResolved, type RelayDeps } from "./relay.js";
+import { answerStepKey, matrixEventKey, sentKey } from "./state.js";
+
+export { ANSWER_WAKES_PER_HOUR, answerComment } from "./answers.js";
 
 /**
  * The inbound side: messages from Hermes become Paperclip writes, attributed
@@ -31,7 +35,33 @@ export interface AnswerMessage {
   matrixEventId: string;
 }
 
-export type InboundMessage = OwnerMessage | AnswerMessage;
+/**
+ * The owner's answer to the current decision of a queue (contract v1.3):
+ * the raw text of the owner's message, or the option of a tap. The plugin
+ * parses it.
+ */
+export interface DecisionAnswerMessage {
+  type: "answer";
+  decisionId: string;
+  issueId: string | null;
+  interactionId: string | null;
+  choice: { index: number; label?: string } | null;
+  text: string | null;
+  matrixEventId: string;
+}
+
+/** `pause` or `decide` in a lead room with a decision queue. */
+export interface QueueCommandMessage {
+  type: "queue_pause" | "queue_resume";
+  lead: string;
+  matrixEventId: string;
+}
+
+export type InboundMessage = OwnerMessage | AnswerMessage | DecisionAnswerMessage | QueueCommandMessage;
+
+function isDecisionAnswer(message: InboundMessage): message is DecisionAnswerMessage {
+  return message.type === "answer" && "decisionId" in message;
+}
 
 /** The longest text the plugin accepts from Hermes. */
 export const MAX_TEXT = 20_000;
@@ -49,8 +79,17 @@ export function parseInbound(body: unknown): { message: InboundMessage } | { pro
     if (b.text.length > MAX_TEXT) return { problem: "text is too long" };
     return { message: { type: "owner_message", lead: b.lead, matrixEventId: b.matrixEventId, text: b.text } };
   }
+  if (b.type === "queue_pause" || b.type === "queue_resume") {
+    if (typeof b.lead !== "string" || b.lead === "") return { problem: "lead is required" };
+    return { message: { type: b.type, lead: b.lead, matrixEventId: b.matrixEventId } };
+  }
   if (b.type === "answer") {
-    if (typeof b.issueId !== "string" || b.issueId === "") return { problem: "issueId is required" };
+    const decisionId = b.decisionId ?? null;
+    if (decisionId !== null && (typeof decisionId !== "string" || decisionId === "" || decisionId.length > 512)) {
+      return { problem: "decisionId must be a string or null" };
+    }
+    if (decisionId === null && (typeof b.issueId !== "string" || b.issueId === "")) return { problem: "issueId is required" };
+    if (decisionId !== null && b.issueId != null && typeof b.issueId !== "string") return { problem: "issueId must be a string or null" };
     const interactionId = b.interactionId ?? null;
     if (interactionId !== null && (typeof interactionId !== "string" || interactionId === "")) {
       return { problem: "interactionId must be a string or null" };
@@ -64,10 +103,23 @@ export function parseInbound(body: unknown): { message: InboundMessage } | { pro
     if (text !== null && (typeof text !== "string" || text.length > MAX_TEXT)) return { problem: "text must be a string" };
     const trimmed = typeof text === "string" && text.trim() !== "" ? text : null;
     if (choice === null && trimmed === null) return { problem: "an answer needs a choice or a text" };
+    if (decisionId !== null) {
+      return {
+        message: {
+          type: "answer",
+          decisionId,
+          issueId: (b.issueId as string | null | undefined) ?? null,
+          interactionId: interactionId as string | null,
+          choice: choice as DecisionAnswerMessage["choice"],
+          text: trimmed,
+          matrixEventId: b.matrixEventId,
+        },
+      };
+    }
     return {
       message: {
         type: "answer",
-        issueId: b.issueId,
+        issueId: b.issueId as string,
         interactionId: interactionId as string | null,
         choice: choice as AnswerMessage["choice"],
         text: trimmed,
@@ -88,10 +140,26 @@ export type InboundOutcome =
   | "already_resolved"
   | "already_answered"
   | "answered"
-  | "commented";
+  | "commented"
+  | "decided"
+  | "paused"
+  | "resumed"
+  | "empty"
+  | "no_queue"
+  | "not_current"
+  | "bad_answer";
 
 /** Outcomes that did nothing because the message cannot be acted on; Hermes must not retry them. */
-export const REFUSED_OUTCOMES: readonly InboundOutcome[] = ["unknown_lead", "not_found", "not_for_owner", "bad_choice", "already_answered"];
+export const REFUSED_OUTCOMES: readonly InboundOutcome[] = [
+  "unknown_lead",
+  "not_found",
+  "not_for_owner",
+  "bad_choice",
+  "already_answered",
+  "no_queue",
+  "not_current",
+  "bad_answer",
+];
 
 /**
  * Act on one message once for its Matrix event id. A write that throws gives
@@ -103,11 +171,18 @@ export const REFUSED_OUTCOMES: readonly InboundOutcome[] = ["unknown_lead", "not
 export async function handleInbound(deps: RelayDeps, message: InboundMessage): Promise<InboundOutcome> {
   const { ctx } = deps;
   const key = matrixEventKey(message.matrixEventId);
-  if (message.type === "owner_message" && !(message.lead in deps.config.leads)) return "unknown_lead";
+  if ((message.type === "owner_message" || message.type === "queue_pause" || message.type === "queue_resume") && !(message.lead in deps.config.leads)) {
+    return "unknown_lead";
+  }
+  if ((message.type === "queue_pause" || message.type === "queue_resume") && !hasQueue(deps, message.lead)) return "no_queue";
   if (!(await recordOnce(ctx.state, key, { at: new Date(deps.now).toISOString(), type: message.type }))) return "duplicate_event";
   let outcome: InboundOutcome;
   try {
-    outcome = message.type === "owner_message" ? await relayOwnerMessage(deps, message) : await answer(deps, message);
+    if (message.type === "owner_message") outcome = await relayOwnerMessage(deps, message);
+    else if (message.type === "queue_pause") outcome = await pauseQueue(deps, message.lead);
+    else if (message.type === "queue_resume") outcome = await resumeQueue(deps, message.lead);
+    else if (isDecisionAnswer(message)) outcome = await answerDecision(deps, message);
+    else outcome = await answer(deps, message as AnswerMessage);
   } catch (error) {
     await ctx.state.delete(key);
     throw error;
@@ -115,24 +190,6 @@ export async function handleInbound(deps: RelayDeps, message: InboundMessage): P
   // A refused message did nothing; a corrected one with the same event id can act.
   if (REFUSED_OUTCOMES.includes(outcome)) await ctx.state.delete(key);
   return outcome;
-}
-
-/** Write a comment as the owner, and remember it as the plugin's own. */
-async function ownerComment(deps: RelayDeps, issueId: string, body: string): Promise<string> {
-  const comment = await deps.ctx.issues.createComment(issueId, body, deps.companyId, { actorUserId: deps.config.ownerUserId });
-  await markOwnComment(deps.ctx, comment.id, new Date(deps.now).toISOString());
-  return comment.id;
-}
-
-/**
- * The answer comment of one Matrix event, once. Its record stays when a later
- * step fails, so the retry does not write it again.
- */
-async function answerCommentOnce(deps: RelayDeps, matrixEventId: string, issueId: string, body: string): Promise<void> {
-  const key = answerStepKey(matrixEventId, "comment");
-  if ((await deps.ctx.state.get(key)) !== null) return;
-  const commentId = await ownerComment(deps, issueId, body);
-  await deps.ctx.state.set(key, commentId);
 }
 
 /**
@@ -145,55 +202,10 @@ async function relayOwnerMessage(deps: RelayDeps, message: OwnerMessage): Promis
   return "relayed";
 }
 
-/** The comment that records an answer, so the Linear mirror shows it. */
-export function answerComment(label: string | null, text: string | null): string {
-  if (label && text) return `Owner answer: ${label}\n\n${text}`;
-  return `Owner answer: ${label ?? text}`;
-}
-
 /** The option label for a choice, from the card as Paperclip has it now; undefined for a bad index. */
 function chosenLabel(view: CardView, choice: AnswerMessage["choice"]): string | null | undefined {
   if (!choice) return null;
   return view.options.find((o) => o.index === choice.index)?.label;
-}
-
-/** The most wakes that owner answers from Matrix start for one issue in an hour. */
-export const ANSWER_WAKES_PER_HOUR = 6;
-const HOUR_MS = 60 * 60_000;
-
-/**
- * Wake the agent that asked an owner question. The question is assigned to
- * the owner, so the owner's comment wakes no agent, and the Linear copy of
- * the answer is the Linear app's and wakes nobody. `agents.invoke` can start
- * any company agent with any prompt, so the plugin invokes only the issue's
- * `createdByAgentId`, with a fixed prompt that names the issue and holds no
- * text from the owner: the agent reads the comment. The wake is recorded
- * before the call, so one Matrix event wakes at most once; a refused wake is
- * logged, not retried.
- */
-async function wakeAsker(deps: RelayDeps, matrixEventId: string, issue: Issue): Promise<boolean> {
-  const { ctx, companyId, now } = deps;
-  const agentId = issue.createdByAgentId;
-  const meta = { issueId: issue.id, agentId, matrixEventId };
-  if (!agentId) return false;
-  if (!(await recordOnce(ctx.state, answerStepKey(matrixEventId, "wake"), new Date(now).toISOString()))) return false;
-  const wakes = (((await ctx.state.get(answerWakesKey(issue.id))) as number[] | null) ?? []).filter((t) => now - t < HOUR_MS);
-  if (wakes.length >= ANSWER_WAKES_PER_HOUR) {
-    ctx.logger.warn("Owner answers woke this agent too often in the last hour; wrote the answer without a wake", meta);
-    return false;
-  }
-  await ctx.state.set(answerWakesKey(issue.id), [...wakes, now]);
-  const name = issue.identifier ?? issue.id;
-  try {
-    await ctx.agents.invoke(agentId, companyId, {
-      reason: "Owner answered in Matrix",
-      prompt: `The owner answered ${name} (issue id ${issue.id}) in Matrix. Read the newest comment on ${name} and continue.`,
-    });
-    return true;
-  } catch (error) {
-    ctx.logger.error("Paperclip refused to wake the agent of an owner question", { ...meta, error: String(error) });
-    return false;
-  }
 }
 
 async function answer(deps: RelayDeps, message: AnswerMessage): Promise<InboundOutcome> {
@@ -217,6 +229,8 @@ async function answer(deps: RelayDeps, message: AnswerMessage): Promise<InboundO
     await answerCommentOnce(deps, message.matrixEventId, issue.id, answerComment(label, message.text));
     if (isOpen(issue)) await wakeAsker(deps, message.matrixEventId, issue);
     await sendOwnerQuestionResolved(deps, issue.id, label ?? message.text ?? "");
+    // A tap on an older card of a queued owner question answers it too.
+    await dropDecisions(deps, issue.id, null);
     return "commented";
   }
   const interaction = (await ctx.issues.listInteractions(issue.id, companyId)).find((i) => i.id === message.interactionId);
@@ -254,7 +268,10 @@ async function answer(deps: RelayDeps, message: AnswerMessage): Promise<InboundO
   // host stores the answer in the card and writes no comment of its own, so
   // this is the one answer comment, which the Linear plugin can forward.
   await answerCommentOnce(deps, message.matrixEventId, issue.id, answerComment(label, message.text));
-  if (resolved) await sendCardResolved(deps, resolved);
+  if (resolved) {
+    await sendCardResolved(deps, resolved);
+    await dropDecisions(deps, issue.id, resolved.id);
+  }
   return resolved ? "answered" : "commented";
 }
 

@@ -3,7 +3,7 @@ import { signOwnerChat } from "./signing.js";
 /** An outbound HTTP call; the worker passes `ctx.http.fetch`, tests pass a fake. */
 export type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
-/** Messages from the plugin to Hermes (contract v1). */
+/** Messages from the plugin to Hermes (contract v1.3). */
 export interface AgentMessage {
   type: "agent_message";
   lead: string;
@@ -16,6 +16,23 @@ export interface AgentMessage {
 export interface CardOption {
   index: number;
   label: string;
+  /** A decision card only: the option's effect, on one line. */
+  effect?: string;
+  /** A decision card only: true for the option that the asker recommends. It is first. */
+  recommended?: boolean;
+}
+
+/** The marker of a card that is the current decision of a queue (contract v1.3). */
+export interface DecisionMarker {
+  /** The decision id; the owner's answer names it. */
+  id: string;
+  /** The place of this decision in the queue run, from 1: "2 of 5". */
+  position: number;
+  total: number;
+  /** Short context for the owner, or null. */
+  context: string | null;
+  /** True when the owner can answer in own words. */
+  other: boolean;
 }
 
 export type CardKind = "ask_user_questions" | "request_confirmation" | "owner_question";
@@ -29,6 +46,8 @@ export interface CardMessage {
   prompt: string;
   options: CardOption[];
   multi: boolean;
+  /** Set only on the current decision of a queue. */
+  decision?: DecisionMarker;
 }
 
 export interface CardResolvedMessage {
@@ -38,7 +57,27 @@ export interface CardResolvedMessage {
   answer: string;
 }
 
-export type OutboundMessage = AgentMessage | CardMessage | CardResolvedMessage;
+/**
+ * What happened to a lead room's decision queue (contract v1.3). Hermes
+ * keeps `active` and `decisionId`: while the queue is active, each owner
+ * message in the room answers that decision.
+ */
+export type QueueEvent = "started" | "resumed" | "paused" | "waiting" | "done" | "empty";
+
+export interface QueueStateMessage {
+  type: "queue_state";
+  lead: string;
+  active: boolean;
+  /** The current decision while active, else null. */
+  decisionId: string | null;
+  event: QueueEvent;
+  /** Decisions that wait, the current one included. */
+  waiting: number;
+  /** Decisions answered in this run of the queue. */
+  decided: number;
+}
+
+export type OutboundMessage = AgentMessage | CardMessage | CardResolvedMessage | QueueStateMessage;
 
 /**
  * What happened to one send:

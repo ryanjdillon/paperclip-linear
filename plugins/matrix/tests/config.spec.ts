@@ -71,3 +71,27 @@ describe("owner question parsing", () => {
     expect(view.options[1].label).toBe("Wait: no action until the next review.");
   });
 });
+
+describe("queueLeads", () => {
+  const withoutQueue = () => {
+    const { queueLeads: _unused, ...rest } = rawConfig;
+    return rest;
+  };
+
+  it("is cos by default, when the config has a cos lead", () => {
+    const parsed = parseConfig(withoutQueue());
+    expect("config" in parsed && parsed.config.queueLeads).toEqual(["cos"]);
+  });
+
+  it("leaves out the default when the config has no cos lead", () => {
+    const parsed = parseConfig({ ...withoutQueue(), leads: { research: { agentId: "a", chatIssueId: "i" } } });
+    expect("config" in parsed && parsed.config.queueLeads).toEqual([]);
+  });
+
+  it("takes an empty list to turn the queue off, and refuses a lead that does not exist", () => {
+    const off = parseConfig({ ...rawConfig, queueLeads: [] });
+    expect("config" in off && off.config.queueLeads).toEqual([]);
+    expect(parseConfig({ ...rawConfig, queueLeads: ["nobody"] })).toEqual({ problems: ["queueLeads names nobody, which is not a lead"] });
+    expect(parseConfig({ ...rawConfig, queueLeads: "cos" })).toEqual({ problems: ["queueLeads must be a list of lead names"] });
+  });
+});

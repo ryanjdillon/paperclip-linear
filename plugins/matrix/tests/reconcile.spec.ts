@@ -21,7 +21,7 @@ describe("reconcile job", () => {
     const hermes = fakeHermes();
     const report = await reconcileCompany(relayDeps(harness, hermes.fetch));
     expect(report).toEqual({ comments: 2, cards: 2, resolved: 0, failed: 0 });
-    expect(hermes.requests.map((r) => [r.body.type, "commentId" in r.body ? r.body.commentId : r.body.issueId])).toEqual([
+    expect(hermes.requests.map((r) => [r.body.type, "commentId" in r.body ? r.body.commentId : "issueId" in r.body ? r.body.issueId : null])).toEqual([
       ["agent_message", "missed"],
       ["card", chatIssueId],
       ["card", "issue-oq-1"],
