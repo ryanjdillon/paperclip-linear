@@ -3,7 +3,8 @@ import { configSchema } from "./config.js";
 
 /**
  * Each capability is used; the README says what for. The plugin creates no
- * issues, wakes no agent itself, and reads no agent records.
+ * issues and reads no agent records. It invokes one agent only: the one that
+ * asked an owner question, after the owner's answer.
  */
 const manifest: PaperclipPluginManifestV1 = {
   id: "ryanjdillon.paperclip-matrix",
@@ -23,6 +24,7 @@ const manifest: PaperclipPluginManifestV1 = {
     "issue.comments.create_human_attributed",
     "issue.interactions.read",
     "issue.interactions.respond",
+    "agents.invoke",
     "plugin.state.read",
     "plugin.state.write",
     "jobs.schedule",

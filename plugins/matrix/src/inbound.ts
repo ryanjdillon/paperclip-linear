@@ -1,10 +1,10 @@
-import type { PluginContext } from "@paperclipai/plugin-sdk";
+import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
 import type { AskUserQuestionsAnswer, IssueThreadInteraction } from "@paperclipai/shared";
 import { recordOnce } from "@ryanjdillon/paperclip-shared";
 import { interactionView, isAddressedToOwner, isOpen, isOwnerQuestion, ownerQuestionView, type CardView } from "./cards.js";
 import type { MatrixConfig } from "./config.js";
 import { markOwnComment, sendCardResolved, sendOwnerQuestionResolved, type RelayDeps } from "./relay.js";
-import { matrixEventKey } from "./state.js";
+import { answerStepKey, answerWakesKey, matrixEventKey } from "./state.js";
 
 /**
  * The inbound side: messages from Hermes become Paperclip writes, attributed
@@ -89,28 +89,49 @@ export type InboundOutcome =
   | "answered"
   | "commented";
 
+/** Outcomes that did nothing because the message cannot be acted on; Hermes must not retry them. */
+export const REFUSED_OUTCOMES: readonly InboundOutcome[] = ["unknown_lead", "not_found", "not_for_owner", "bad_choice"];
+
 /**
  * Act on one message once for its Matrix event id. A write that throws gives
  * the claim back and throws again, so the webhook answers 5xx and Hermes
- * sends the message again.
+ * sends the message again. The steps of an answer (resolve the card, write
+ * the comment, wake the asker) each have a record under the event id, so a
+ * retry does only the steps that are not done.
  */
 export async function handleInbound(deps: RelayDeps, message: InboundMessage): Promise<InboundOutcome> {
   const { ctx } = deps;
   const key = matrixEventKey(message.matrixEventId);
   if (message.type === "owner_message" && !(message.lead in deps.config.leads)) return "unknown_lead";
   if (!(await recordOnce(ctx.state, key, { at: new Date(deps.now).toISOString(), type: message.type }))) return "duplicate_event";
+  let outcome: InboundOutcome;
   try {
-    return message.type === "owner_message" ? await relayOwnerMessage(deps, message) : await answer(deps, message);
+    outcome = message.type === "owner_message" ? await relayOwnerMessage(deps, message) : await answer(deps, message);
   } catch (error) {
     await ctx.state.delete(key);
     throw error;
   }
+  // A refused message did nothing; a corrected one with the same event id can act.
+  if (REFUSED_OUTCOMES.includes(outcome)) await ctx.state.delete(key);
+  return outcome;
 }
 
 /** Write a comment as the owner, and remember it as the plugin's own. */
-async function ownerComment(deps: RelayDeps, issueId: string, body: string): Promise<void> {
+async function ownerComment(deps: RelayDeps, issueId: string, body: string): Promise<string> {
   const comment = await deps.ctx.issues.createComment(issueId, body, deps.companyId, { actorUserId: deps.config.ownerUserId });
   await markOwnComment(deps.ctx, comment.id, new Date(deps.now).toISOString());
+  return comment.id;
+}
+
+/**
+ * The answer comment of one Matrix event, once. Its record stays when a later
+ * step fails, so the retry does not write it again.
+ */
+async function answerCommentOnce(deps: RelayDeps, matrixEventId: string, issueId: string, body: string): Promise<void> {
+  const key = answerStepKey(matrixEventId, "comment");
+  if ((await deps.ctx.state.get(key)) !== null) return;
+  const commentId = await ownerComment(deps, issueId, body);
+  await deps.ctx.state.set(key, commentId);
 }
 
 /**
@@ -135,20 +156,61 @@ function chosenLabel(view: CardView, choice: AnswerMessage["choice"]): string | 
   return view.options.find((o) => o.index === choice.index)?.label;
 }
 
+/** The most wakes that owner answers from Matrix start for one issue in an hour. */
+export const ANSWER_WAKES_PER_HOUR = 6;
+const HOUR_MS = 60 * 60_000;
+
+/**
+ * Wake the agent that asked an owner question. The question is assigned to
+ * the owner, so the owner's comment wakes no agent, and the Linear copy of
+ * the answer is the Linear app's and wakes nobody. `agents.invoke` can start
+ * any company agent with any prompt, so the plugin invokes only the issue's
+ * `createdByAgentId`, with a fixed prompt that names the issue and holds no
+ * text from the owner: the agent reads the comment. The wake is recorded
+ * before the call, so one Matrix event wakes at most once; a refused wake is
+ * logged, not retried.
+ */
+async function wakeAsker(deps: RelayDeps, matrixEventId: string, issue: Issue): Promise<boolean> {
+  const { ctx, companyId, now } = deps;
+  const agentId = issue.createdByAgentId;
+  const meta = { issueId: issue.id, agentId, matrixEventId };
+  if (!agentId) return false;
+  if (!(await recordOnce(ctx.state, answerStepKey(matrixEventId, "wake"), new Date(now).toISOString()))) return false;
+  const wakes = (((await ctx.state.get(answerWakesKey(issue.id))) as number[] | null) ?? []).filter((t) => now - t < HOUR_MS);
+  if (wakes.length >= ANSWER_WAKES_PER_HOUR) {
+    ctx.logger.warn("Owner answers woke this agent too often in the last hour; wrote the answer without a wake", meta);
+    return false;
+  }
+  await ctx.state.set(answerWakesKey(issue.id), [...wakes, now]);
+  const name = issue.identifier ?? issue.id;
+  try {
+    await ctx.agents.invoke(agentId, companyId, {
+      reason: "Owner answered in Matrix",
+      prompt: `The owner answered ${name} (issue id ${issue.id}) in Matrix. Read the newest comment on ${name} and continue.`,
+    });
+    return true;
+  } catch (error) {
+    ctx.logger.error("Paperclip refused to wake the agent of an owner question", { ...meta, error: String(error) });
+    return false;
+  }
+}
+
 async function answer(deps: RelayDeps, message: AnswerMessage): Promise<InboundOutcome> {
   const { ctx, companyId, config } = deps;
   const issue = await ctx.issues.get(message.issueId, companyId);
   if (!issue) return "not_found";
+  const commented = (await ctx.state.get(answerStepKey(message.matrixEventId, "comment"))) !== null;
   if (message.interactionId === null) {
     // An owner question: the answer is the owner's comment on it.
     if (!isOwnerQuestion(issue, config.ownerUserId)) return "not_for_owner";
     const label = chosenLabel(ownerQuestionView(issue), message.choice);
     if (label === undefined) return "bad_choice";
-    if (!isOpen(issue)) {
+    if (!commented && !isOpen(issue)) {
       await sendOwnerQuestionResolved(deps, issue.id, issue.status);
       return "already_resolved";
     }
-    await ownerComment(deps, issue.id, answerComment(label, message.text));
+    await answerCommentOnce(deps, message.matrixEventId, issue.id, answerComment(label, message.text));
+    if (isOpen(issue)) await wakeAsker(deps, message.matrixEventId, issue);
     await sendOwnerQuestionResolved(deps, issue.id, label ?? message.text ?? "");
     return "commented";
   }
@@ -158,13 +220,22 @@ async function answer(deps: RelayDeps, message: AnswerMessage): Promise<InboundO
   const view = interactionView(interaction, config.ownerUserId);
   const label = view ? chosenLabel(view, message.choice) : null;
   if (label === undefined) return "bad_choice";
-  if (interaction.status !== "pending") {
+  const resolvedKey = answerStepKey(message.matrixEventId, "resolved");
+  // This event resolved the card before a later step failed: finish the steps.
+  const resolvedHere = (await ctx.state.get(resolvedKey)) !== null;
+  if (interaction.status !== "pending" && !resolvedHere) {
     await sendCardResolved(deps, interaction);
     return "already_resolved";
   }
-  const resolved = view?.answerable ? await resolveCard(ctx, companyId, config, interaction, message, label) : null;
-  // The answer is first: a human comment can supersede a pending card.
-  await ownerComment(deps, issue.id, answerComment(label, message.text));
+  let resolved: IssueThreadInteraction | null = resolvedHere ? interaction : null;
+  if (!resolvedHere && view?.answerable) {
+    resolved = await resolveCard(ctx, companyId, config, interaction, message, label);
+    if (resolved) await ctx.state.set(resolvedKey, resolved.status);
+  }
+  // The answer is first: a human comment can supersede a pending card. The
+  // host stores the answer in the card and writes no comment of its own, so
+  // this is the one answer comment, which the Linear plugin can forward.
+  await answerCommentOnce(deps, message.matrixEventId, issue.id, answerComment(label, message.text));
   if (resolved) await sendCardResolved(deps, resolved);
   return resolved ? "answered" : "commented";
 }
@@ -202,6 +273,7 @@ async function resolveCard(
     const result = await ctx.issues.answerQuestions(
       interaction.issueId,
       interaction.id,
+      // The host keeps the summary in the card's result; it writes no comment.
       { answers, summaryMarkdown: answerComment(label, message.text), actorUserId },
       companyId,
     );
