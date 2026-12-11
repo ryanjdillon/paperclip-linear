@@ -75,7 +75,8 @@ plugin does it for them (ADR 0009).
   description do not go to Linear.
 - An agent's comment on the Paperclip issue goes to the Linear issue, after
   the line "From the Paperclip agent:" (ADR 0010). People's Paperclip
-  comments do not.
+  comments do not. After a close on either side, or after the issue went
+  back to an agent, agent comments stay in Paperclip.
 
 ## Issues that agents file in a team
 
@@ -94,7 +95,7 @@ unassigned (ADR 0010).
   other people are added without a wake.
 - Complete or cancel either side, and the other side closes.
 - An agent's comment on the Paperclip issue goes to the Linear issue, as for
-  owner items.
+  owner items, until the issue is closed on either side.
 - A team that is not in `mirrorTeams` is refused: the plugin logs it, and no
   Linear issue is made.
 
