@@ -228,6 +228,10 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
 - An owner item's Linear id is chosen and recorded before `issueCreate`, and a
   close is recorded before it is written (ADR 0009). The plugin's comments on
   owner items are by the app, so the comment import skips them.
+- An agent comment on a mirrored issue goes to Linear with the key
+  `mirror-comment:<Paperclip comment id>` in `outbound`, recorded before the
+  call (ADR 0010). Only `actorType: agent` comments go out, so imported
+  comments do not echo.
 - Paperclip writes made by the plugin have `actorType: plugin`, and the event
   handlers ignore them.
 - Every wakeup passes an idempotency key.

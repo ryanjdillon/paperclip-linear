@@ -12,6 +12,7 @@ import {
   syncMirror,
   type MirrorIssuePayload,
 } from "./mirror.js";
+import { handleMirrorComment } from "./mirror-comments.js";
 import { COMPANIES_KEY, RECONCILE_JOB, reconcileCompany } from "./reconcile.js";
 import { handleStatusEvent, STATUS_EVENTS } from "./status.js";
 import { checkDelivery, firstDelivery } from "./linear/webhook.js";
@@ -207,6 +208,26 @@ export async function handleOwnerEvent(context: PluginContext, event: PluginEven
   }
 }
 
+/**
+ * Post an agent's Paperclip comment to the Linear issue of a mirrored issue
+ * (ADR 0010). A company with no mirror rule costs one config read.
+ */
+export async function handleMirrorCommentEvent(context: PluginContext, event: PluginEvent, fetch: Fetch): Promise<void> {
+  try {
+    if (event.actorType !== "agent" || !event.entityId) return;
+    const parsed = parseConfig(await context.config.get(event.companyId));
+    if ("problems" in parsed || mirrorRules(parsed.config).length === 0) return;
+    const linear = await linearFor(context, event.companyId, parsed.config, fetch);
+    const outcome = await handleMirrorComment({ ctx: context, linear, companyId: event.companyId, config: parsed.config }, event);
+    if (outcome === "posted" || outcome === "observed") {
+      context.logger.info("Posted an agent comment to a mirrored issue", { issueId: event.entityId, outcome });
+    }
+  } catch (error) {
+    // Events arrive at most once; a comment whose post failed stays in Paperclip.
+    context.logger.error("Failed to post an agent comment to a mirrored issue", { issueId: event.entityId, error: String(error) });
+  }
+}
+
 const plugin = definePlugin({
   async setup(context) {
     ctx = context;
@@ -234,6 +255,7 @@ const plugin = definePlugin({
     for (const eventType of MIRROR_EVENTS) {
       context.events.on(eventType, (event) => handleOwnerEvent(context, event, hostFetch(context)));
     }
+    context.events.on("issue.comment.created", (event) => handleMirrorCommentEvent(context, event, hostFetch(context)));
   },
 
   async onConfigChanged(newConfig, change) {
