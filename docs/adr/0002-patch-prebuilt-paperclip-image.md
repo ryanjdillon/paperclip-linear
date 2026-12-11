@@ -42,6 +42,22 @@ How to rebase the patches is in
   SDK internals. A pnpm patch keeps the method on `ctx.issues`, where it
   will be when upstream has it.
 
+## Scope of the new method
+
+The method gives a plugin the same reach as `respondInteraction`, not the
+same as the web app's respond route:
+
+- A plugin can answer for any active, non-viewer human member of the
+  company, unless the card names a different addressee: the service's
+  resolver-audience check still applies. This is the scope of
+  `acceptInteraction` and `respondInteraction`.
+- The REST route also runs `getAccessibleResource`, the containment check,
+  and the cross-issue run cap. The plugin path does not, and neither does
+  `respondInteraction`.
+- So a plugin must take `actorUserId` only from a verified pairing. For the
+  Linear plugin, that is the fixed owner user id in its config, never an id
+  that comes from a Linear comment or webhook.
+
 ## Consequences
 
 Each Paperclip bump must rebase the patches: the bundle's chunk names and
