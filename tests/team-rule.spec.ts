@@ -224,3 +224,22 @@ describe("team rule through the worker", () => {
     expect(linear.createInputs).toEqual([expect.objectContaining({ teamId: "team-bry" })]);
   });
 });
+
+describe("team rule retries", () => {
+  it("creates a pending issue in the team of its first try after a relabel", async () => {
+    clearMirrorCaches();
+    const harness = createTestHarness({ manifest });
+    const linear = fakeLinear({ labels: [], projectId: null });
+    const both = { BRY: { teamId: "team-bry", labelId: "label-bry" }, BUS: { teamId: "team-bus", labelId: "label-bus" } };
+    const deps = { ctx: harness.ctx, linear: linear.api, companyId, config: config("act", { mirrorTeams: both }) };
+    harness.seed({ issues: [teamIssue("pc-1")] });
+    // The first try fails: Linear stores nothing.
+    const failing = { ...deps, linear: { ...linear.api, createIssue: async () => Promise.reject(new Error("boom")), issueRefs: linear.api.issueRefs.bind(linear.api) } as unknown as typeof linear.api };
+    expect(await syncMirror(failing, (await harness.ctx.issues.get("pc-1", companyId))!)).toBe("failed");
+    const relabelled = { ...(await harness.ctx.issues.get("pc-1", companyId))!, labels: [label("linear:BUS")] };
+    expect(await syncMirror(deps, relabelled)).toBe("linked");
+    expect(linear.createInputs).toEqual([expect.objectContaining({ teamId: "team-bry" })]);
+    expect(linear.createInputs[0]).not.toHaveProperty("labelIds");
+    expect(harness.logs.some((l) => l.message.includes("points at another team"))).toBe(true);
+  });
+});

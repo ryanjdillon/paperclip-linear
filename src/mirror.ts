@@ -219,8 +219,21 @@ async function createMirror(
 ): Promise<MirrorOutcome> {
   const { ctx, linear, companyId, config } = deps;
   if (config.mode === "observe") return observe(ctx, `create a mirrored issue in Linear (${rule.name} rule)`, issue);
-  const target = await rule.target(deps, issue);
+  let target = await rule.target(deps, issue);
   if (!target) return "not_owner_item";
+  // A retry creates in the team the record chose, so a later close finds the
+  // team's states. A relabel or a config change after the first try does not
+  // move the issue; the label of the other team is dropped.
+  if (pending?.teamId && target.teamId !== pending.teamId) {
+    ctx.logger.warn("A pending mirrored issue now points at another team; creating it in the team of the first try", {
+      paperclipIssueId: issue.id,
+      rule: rule.name,
+      teamId: pending.teamId,
+      newTeamId: target.teamId,
+    });
+    const { labelId: _, ...rest } = target;
+    target = { ...rest, teamId: pending.teamId };
+  }
   let mirror = pending;
   if (!mirror) {
     mirror = {
