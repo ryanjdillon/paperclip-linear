@@ -11,22 +11,8 @@ docs:
 # The SDK pins, the SDK patch, and the image patches match the Paperclip
 # image tag and digest in the Dockerfile (docs/paperclip-patches.md).
 pins:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    image=$(grep -o 'ghcr.io/paperclipai/paperclip:[^ ]*' Dockerfile)
-    tag=${image#*:}; tag=${tag%@*}; digest=${image#*@}
-    fail() { echo "pins: $*; see docs/paperclip-patches.md" >&2; exit 1; }
-    for plugin in plugins/*/package.json; do
-      for pkg in plugin-sdk shared; do
-        pin=$(node -p "(require('./$plugin').devDependencies ?? {})['@paperclipai/$pkg'] ?? ''")
-        [ -z "$pin" ] || [ "$pin" = "$tag" ] || fail "$plugin pins @paperclipai/$pkg $pin, the image is $tag"
-      done
-    done
-    grep -q "'@paperclipai/plugin-sdk@$tag': patches/@paperclipai__plugin-sdk@$tag.patch" pnpm-workspace.yaml \
-      || fail "pnpm-workspace.yaml does not patch @paperclipai/plugin-sdk@$tag"
-    for patch in patches/paperclip-image/*.patch; do
-      grep -q "$digest" "$patch" || fail "$patch is not made for $digest"
-    done
+    scripts/check-pins.sh
+    scripts/check-pins-selftest.sh
 
 # Typecheck every package and plugin.
 lint:
