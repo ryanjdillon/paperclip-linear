@@ -41,6 +41,9 @@ export async function handleMirrorComment(deps: MirrorDeps, event: PluginEvent):
     return "unlinked";
   }
   if (!ruleFor(record, config)) return "unlinked";
+  // A closed mirror, or an owner item that went back to an agent, does not
+  // wait on Linear any more; more comments there are noise.
+  if (record.closed || record.movedAwayAt) return "skipped";
   const commentId = (event.payload as { commentId?: unknown } | undefined)?.commentId;
   const comments = await ctx.issues.listComments(event.entityId, companyId);
   const comment = typeof commentId === "string" ? comments.find((c) => c.id === commentId) : comments.at(-1);

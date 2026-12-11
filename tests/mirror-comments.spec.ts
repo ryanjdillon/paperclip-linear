@@ -6,7 +6,7 @@ import type { LinearConfig } from "../src/config.js";
 import manifest from "../src/manifest.js";
 import { syncMirror } from "../src/mirror.js";
 import { handleMirrorComment, MIRROR_COMMENT_PREFIX } from "../src/mirror-comments.js";
-import { clearMirrorCaches } from "../src/mirror-state.js";
+import { clearMirrorCaches, ownerMirrorKey, type MirrorRecord } from "../src/mirror-state.js";
 import { teamIssueUuid } from "../src/team-rule.js";
 import { handleMirrorCommentEvent, tokenSources } from "../src/worker.js";
 import { appUserId, companyId, config, fakeLinear, humanComment, ownerIssue } from "./fakes.js";
@@ -72,6 +72,16 @@ describe("agent comments on mirrored issues", () => {
     const outcome = await handleCommentEvent({ ...deps, linear: linear.api }, { action: "create", data: { id: "lin-c-1", issueId: linearId } });
     expect(outcome).toBe("by_app");
     expect((await harness.ctx.issues.listComments("pc-1", companyId)).map((c) => c.body)).toEqual([]);
+  });
+
+  it("sends no comment to a closed mirror or to an owner item that went back to an agent", async () => {
+    const record = harness.getState(ownerMirrorKey("pc-1")) as MirrorRecord;
+    const comment = await harness.ctx.issues.createComment("pc-1", "One more thing.", companyId);
+    await harness.ctx.state.set(ownerMirrorKey("pc-1"), { ...record, closed: { by: "linear", status: "done", at: "x", applied: true } } satisfies MirrorRecord);
+    expect(await handleMirrorComment(deps, commentEvent(comment.id, "agent"))).toBe("skipped");
+    await harness.ctx.state.set(ownerMirrorKey("pc-1"), { ...record, movedAwayAt: "x" } satisfies MirrorRecord);
+    expect(await handleMirrorComment(deps, commentEvent(comment.id, "agent", "e-2"))).toBe("skipped");
+    expect(linear.createdComments).toEqual([]);
   });
 
   it("posts nothing for an issue that is not mirrored, and nothing in observe mode", async () => {

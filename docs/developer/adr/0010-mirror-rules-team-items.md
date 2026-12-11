@@ -78,7 +78,9 @@ posts once. Only comments with `actorType: agent` go out. The comments that
 the import adds are the plugin's, and a person's Paperclip comment stays in
 Paperclip, as for intake tasks. The import skips the app's comments
 (ADR 0008), so a posted comment does not come back. A comment on a mirror
-that Linear has not confirmed stays in Paperclip.
+that Linear has not confirmed stays in Paperclip, and the reconcile job does
+not send it later. A mirror that is closed on either side, or an owner item
+that went back to an agent, gets no more agent comments.
 
 ## Alternatives considered
 
