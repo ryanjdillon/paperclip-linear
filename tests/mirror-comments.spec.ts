@@ -1,12 +1,13 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { createTestHarness } from "@paperclipai/plugin-sdk/testing";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
-import { commentKey, handleCommentEvent } from "../src/comments.js";
+import { commentKey, handleCommentEvent, importedCommentBody } from "../src/comments.js";
 import type { LinearConfig } from "../src/config.js";
 import manifest from "../src/manifest.js";
 import { syncMirror } from "../src/mirror.js";
-import { handleMirrorComment, MIRROR_COMMENT_PREFIX } from "../src/mirror-comments.js";
+import { handleMirrorComment, MIRROR_COMMENT_PREFIX, OWNER_ANSWER_PREFIX } from "../src/mirror-comments.js";
 import { clearMirrorCaches, ownerMirrorKey, type MirrorRecord } from "../src/mirror-state.js";
+import { ownerIssueUuid } from "../src/owner-rule.js";
 import { teamIssueUuid } from "../src/team-rule.js";
 import { handleMirrorCommentEvent, tokenSources } from "../src/worker.js";
 import { appUserId, companyId, config, fakeLinear, humanComment, ownerIssue, type FakeComment } from "./fakes.js";
@@ -120,5 +121,99 @@ describe("agent comments on mirrored issues", () => {
     const comment = await worker.ctx.issues.createComment("pc-1", "Filed.", companyId);
     await handleMirrorCommentEvent(worker.ctx, commentEvent(comment.id, "agent"), workerLinear.fetch);
     expect(workerLinear.createdComments).toEqual([{ issueId: linearId, body: `${MIRROR_COMMENT_PREFIX}\n\nFiled.` }]);
+  });
+});
+
+describe("the owner's answers on owner items", () => {
+  let harness: ReturnType<typeof createTestHarness>;
+  let linear: ReturnType<typeof fakeLinear>;
+  let deps: { ctx: typeof harness.ctx; linear: typeof linear.api; companyId: string; config: LinearConfig };
+  const linearId = ownerIssueUuid(companyId, "pc-1");
+  const answerConfig = (answerActorIds?: string[]) =>
+    config("act", {
+      ownerQueue: { teamId: "team-1", assigneeLinearUserId: "lin-owner", paperclipUserId: "user-owner", ...(answerActorIds ? { answerActorIds } : {}) },
+    });
+  const event = (commentId: string, actorType: PluginEvent["actorType"], actorId: string, eventId = `e-${commentId}`): PluginEvent => ({
+    ...commentEvent(commentId, actorType, eventId),
+    actorId,
+  });
+
+  beforeEach(async () => {
+    clearMirrorCaches();
+    harness = createTestHarness({ manifest });
+    linear = fakeLinear({ labels: [], projectId: null });
+    deps = { ctx: harness.ctx, linear: linear.api, companyId, config: answerConfig(["relay-1"]) };
+    harness.seed({ issues: [ownerIssue("pc-1", { createdByAgentId: "agent-ceo" })] });
+    await syncMirror(deps, (await harness.ctx.issues.get("pc-1", companyId))!);
+    linear.createdComments.length = 0;
+  });
+
+  it("posts a person's comment once, as the owner's answer", async () => {
+    const comment = await harness.ctx.issues.createComment("pc-1", "Option B.", companyId);
+    expect(await handleMirrorComment(deps, event(comment.id, "user", "user-owner"))).toBe("posted");
+    expect(await handleMirrorComment(deps, event(comment.id, "user", "user-owner", "e-replay"))).toBe("duplicate");
+    expect(linear.createdComments).toEqual([{ issueId: linearId, body: `${OWNER_ANSWER_PREFIX}\n\nOption B.` }]);
+  });
+
+  it("posts a comment of an allowlisted actor once, as an answer, also when the actor is an agent", async () => {
+    const comment = await harness.ctx.issues.createComment("pc-1", "Option A.", companyId);
+    expect(await handleMirrorComment(deps, event(comment.id, "agent", "relay-1"))).toBe("posted");
+    expect(await handleMirrorComment(deps, event(comment.id, "agent", "relay-1", "e-replay"))).toBe("duplicate");
+    expect(linear.createdComments).toEqual([{ issueId: linearId, body: `${OWNER_ANSWER_PREFIX}\n\nOption A.` }]);
+  });
+
+  it("posts an allowlisted plugin actor's comment as an answer, and other plugin comments not at all", async () => {
+    const relay = await harness.ctx.issues.createComment("pc-1", "Option C.", companyId);
+    expect(await handleMirrorComment(deps, event(relay.id, "plugin", "relay-1"))).toBe("posted");
+    const other = await harness.ctx.issues.createComment("pc-1", "A note.", companyId);
+    expect(await handleMirrorComment(deps, event(other.id, "plugin", "another-plugin"))).toBe("skipped");
+    expect(linear.createdComments).toEqual([{ issueId: linearId, body: `${OWNER_ANSWER_PREFIX}\n\nOption C.` }]);
+  });
+
+  it("never sends back a comment that the import added, even from an allowlisted actor", async () => {
+    const body = importedCommentBody("Ryan", "owner", "lin-owner", "https://linear.app/x/issue/BUS-1#comment-1", "Go with B.");
+    const imported = await harness.ctx.issues.createComment("pc-1", body, companyId);
+    expect(await handleMirrorComment(deps, event(imported.id, "plugin", "relay-1"))).toBe("skipped");
+    expect(await handleMirrorComment(deps, event(imported.id, "user", "user-owner", "e-2"))).toBe("skipped");
+    expect(linear.createdComments).toEqual([]);
+  });
+
+  it("keeps an agent's own comment as an agent comment when the agent is not allowlisted", async () => {
+    const comment = await harness.ctx.issues.createComment("pc-1", "I will wait for the answer.", companyId);
+    expect(await handleMirrorComment(deps, event(comment.id, "agent", "agent-ceo"))).toBe("posted");
+    expect(linear.createdComments).toEqual([{ issueId: linearId, body: `${MIRROR_COMMENT_PREFIX}\n\nI will wait for the answer.` }]);
+  });
+
+  it("keeps an answer in Paperclip while the mirror is pending, and does not import the posted answer back", async () => {
+    const record = harness.getState(ownerMirrorKey("pc-1")) as MirrorRecord;
+    await harness.ctx.state.set(ownerMirrorKey("pc-1"), { ...record, status: "pending" } satisfies MirrorRecord);
+    const early = await harness.ctx.issues.createComment("pc-1", "Option A.", companyId);
+    expect(await handleMirrorComment(deps, event(early.id, "user", "user-owner"))).toBe("unlinked");
+    await harness.ctx.state.set(ownerMirrorKey("pc-1"), record);
+
+    const stored: FakeComment[] = [];
+    linear = fakeLinear({ labels: [], projectId: null }, [], stored);
+    const roundTrip = { ...deps, linear: linear.api };
+    const comment = await harness.ctx.issues.createComment("pc-1", "Option B.", companyId);
+    expect(await handleMirrorComment(roundTrip, event(comment.id, "user", "user-owner"))).toBe("posted");
+    const [posted] = linear.createdComments;
+    stored.push(
+      humanComment("lin-c-2", {
+        issueId: posted.issueId,
+        body: posted.body,
+        url: "https://linear.app/x/issue/BUS-1#comment-lin-c-2",
+        user: { id: appUserId, name: "Paperclip", displayName: "paperclip", app: true },
+      }),
+    );
+    const before = (await harness.ctx.issues.listComments("pc-1", companyId)).length;
+    expect(await handleCommentEvent(roundTrip, { action: "create", data: { id: "lin-c-2", issueId: posted.issueId } })).toBe("by_app");
+    expect(await harness.ctx.issues.listComments("pc-1", companyId)).toHaveLength(before);
+  });
+
+  it("posts a relay's agent comment as an agent comment when the relay is not allowlisted", async () => {
+    const comment = await harness.ctx.issues.createComment("pc-1", "Option B.", companyId);
+    const noAllowlist = { ...deps, config: answerConfig() };
+    expect(await handleMirrorComment(noAllowlist, event(comment.id, "agent", "relay-1"))).toBe("posted");
+    expect(linear.createdComments).toEqual([{ issueId: linearId, body: `${MIRROR_COMMENT_PREFIX}\n\nOption B.` }]);
   });
 });

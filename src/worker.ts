@@ -209,22 +209,24 @@ export async function handleOwnerEvent(context: PluginContext, event: PluginEven
 }
 
 /**
- * Post an agent's Paperclip comment to the Linear issue of a mirrored issue
- * (ADR 0010). A company with no mirror rule costs one config read.
+ * Post a Paperclip comment to the Linear issue of a mirrored issue: an
+ * agent's comment, or the owner's answer on an owner item (ADR 0010). The
+ * actor alone cannot decide it, because `ownerQueue.answerActorIds` is in
+ * the config. A company with no mirror rule costs one config read.
  */
 export async function handleMirrorCommentEvent(context: PluginContext, event: PluginEvent, fetch: Fetch): Promise<void> {
   try {
-    if (event.actorType !== "agent" || !event.entityId) return;
+    if (!event.entityId) return;
     const parsed = parseConfig(await context.config.get(event.companyId));
     if ("problems" in parsed || mirrorRules(parsed.config).length === 0) return;
     const linear = await linearFor(context, event.companyId, parsed.config, fetch);
     const outcome = await handleMirrorComment({ ctx: context, linear, companyId: event.companyId, config: parsed.config }, event);
     if (outcome === "posted" || outcome === "observed") {
-      context.logger.info("Posted an agent comment to a mirrored issue", { issueId: event.entityId, outcome });
+      context.logger.info("Posted a comment to a mirrored issue", { issueId: event.entityId, outcome });
     }
   } catch (error) {
     // Events arrive at most once; a comment whose post failed stays in Paperclip.
-    context.logger.error("Failed to post an agent comment to a mirrored issue", { issueId: event.entityId, error: String(error) });
+    context.logger.error("Failed to post a comment to a mirrored issue", { issueId: event.entityId, error: String(error) });
   }
 }
 
