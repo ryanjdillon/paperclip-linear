@@ -43,6 +43,15 @@ export const queueSeqKey = (companyId: string, lead: string) => instanceKey(`mat
  */
 export const decisionIntentKey = (interactionId: string) => instanceKey(`matrix-decision-intent:${interactionId}`);
 
+/** The cards of a company that have a saved intent, so that a stale one can be dropped. */
+export const decisionIntentsKey = (companyId: string) => instanceKey(`matrix-decision-intents:${companyId}`);
+
+/** One entry of the intent index. */
+export interface IntentRef {
+  issueId: string;
+  interactionId: string;
+}
+
 /** The delivery-id prefix of inbound messages (dedupe). */
 export const INBOUND_DELIVERY_PREFIX = "matrix-delivery";
 

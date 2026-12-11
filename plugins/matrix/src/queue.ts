@@ -1,11 +1,20 @@
 import type { Issue, IssueComment } from "@paperclipai/plugin-sdk";
 import type { AskUserQuestionsAnswer, AskUserQuestionsInteraction, IssueThreadInteraction } from "@paperclipai/shared";
 import { recordOnce } from "@ryanjdillon/paperclip-shared";
-import { answerComment, answerCommentOnce, ownerComment, wakeAsker } from "./answers.js";
+import { answerComment, answerCommentOnce, wakeAsker } from "./answers.js";
 import { isAddressedToOwner, isOpen, isOwnerQuestion, ownerQuestionView } from "./cards.js";
 import type { CardKind, CardOption, QueueEvent } from "./hermes.js";
 import { addOpenCard, sendCardResolved, sendOnce, sendOwnerQuestionResolved, type RelayDeps, type SendOutcome } from "./relay.js";
-import { answerStepKey, decisionIntentKey, queueKey, queueSeqKey, sentKey, type OutboundSubject } from "./state.js";
+import {
+  answerStepKey,
+  decisionIntentKey,
+  decisionIntentsKey,
+  queueKey,
+  queueSeqKey,
+  sentKey,
+  type IntentRef,
+  type OutboundSubject,
+} from "./state.js";
 
 /**
  * The decision queue of a lead room (DIL-1158). The owner gets one decision
@@ -618,7 +627,8 @@ export async function answerDecision(
       applied = outcome;
       await deps.ctx.state.set(stepKey, applied);
     }
-    if (applied.applied) await answerCommentOnce(deps, message.matrixEventId, item.issueId, applied.comment);
+    // The comment is once for each decision, so a recovery and a retry write one.
+    if (applied.applied) await answerCommentOnce(deps, decisionStepId(item.id), item.issueId, applied.comment);
     if (item.kind === "owner_question") {
       const issue = found?.issue ?? (await deps.ctx.issues.get(item.issueId, deps.companyId));
       if (issue) await wakeAsker(deps, message.matrixEventId, issue);
@@ -628,7 +638,7 @@ export async function answerDecision(
       if (interaction) await sendCardResolved(deps, interaction);
       if (item.interactionId) {
         delete state.partials[item.interactionId];
-        await deps.ctx.state.delete(decisionIntentKey(item.interactionId));
+        await clearIntent(deps, item.interactionId);
       }
     }
     const ids = state.items.filter((i) => matches(i, item.issueId, item.interactionId)).map((i) => i.id);
@@ -673,18 +683,18 @@ async function applyAnswer(
     return { comment: answerComment(label, parsed.text), resolved: label ?? parsed.text ?? "", applied: true };
   }
   const interaction = found.interaction!;
-  const intentKey = decisionIntentKey(interaction.id);
   if (interaction.kind === "request_confirmation") {
     const action = parsed.options[0].index === 1 ? "accept" : "reject";
     const comment = answerComment(label, parsed.text);
-    await ctx.state.set(intentKey, { decisionId: item.id, issueId: item.issueId, comment, action } satisfies DecisionIntent);
+    const reason = action === "reject" ? parsed.text?.trim() || null : null;
+    await saveIntent(deps, interaction, { decisionId: item.id, issueId: item.issueId, comment, action, reason });
     const result = await ctx.issues.respondInteraction(
       interaction.issueId,
       interaction.id,
       { action, actorUserId, ...(action === "reject" && parsed.text ? { reason: parsed.text } : {}) },
       companyId,
     );
-    if (!result.applied) await ctx.state.delete(intentKey);
+    if (!result.applied) await clearIntent(deps, interaction.id);
     return { comment, resolved: label ?? "", applied: result.applied };
   }
   const ask = interaction as AskUserQuestionsInteraction;
@@ -701,10 +711,15 @@ async function applyAnswer(
   }
   const answers = questions.map((q) => collected.find((a) => a.questionId === q.id)!);
   const comment = questions.length === 1 ? answerComment(label, parsed.text) : splitCardComment(ask, answers);
-  await ctx.state.set(intentKey, { decisionId: item.id, issueId: item.issueId, comment } satisfies DecisionIntent);
+  await saveIntent(deps, interaction, { decisionId: item.id, issueId: item.issueId, comment });
   const result = await ctx.issues.answerQuestions(interaction.issueId, interaction.id, { answers, summaryMarkdown: comment, actorUserId }, companyId);
-  if (!result.applied) await ctx.state.delete(intentKey);
+  if (!result.applied) await clearIntent(deps, interaction.id);
   return { comment, resolved: comment, applied: result.applied };
+}
+
+/** The step id of a decision's answer comment: one comment for each decision. */
+export function decisionStepId(decisionId: string): string {
+  return `decision:${decisionId}`;
 }
 
 /** The owner's answer to a card, saved before the card write (`decisionIntentKey`). */
@@ -714,35 +729,75 @@ export interface DecisionIntent {
   comment: string;
   /** A confirmation only. */
   action?: "accept" | "reject";
+  /** A confirmation only: the reject reason, trimmed; null for none. */
+  reason?: string | null;
+}
+
+async function saveIntent(deps: RelayDeps, interaction: IssueThreadInteraction, intent: DecisionIntent): Promise<void> {
+  const index = decisionIntentsKey(deps.companyId);
+  const refs = ((await deps.ctx.state.get(index)) as IntentRef[] | null) ?? [];
+  if (!refs.some((r) => r.interactionId === interaction.id)) {
+    await deps.ctx.state.set(index, [...refs, { issueId: interaction.issueId, interactionId: interaction.id }]);
+  }
+  await deps.ctx.state.set(decisionIntentKey(interaction.id), intent);
+}
+
+/** Delete the intent of a card and its index entry. */
+export async function clearIntent(deps: RelayDeps, interactionId: string): Promise<void> {
+  await deps.ctx.state.delete(decisionIntentKey(interactionId));
+  const index = decisionIntentsKey(deps.companyId);
+  const refs = ((await deps.ctx.state.get(index)) as IntentRef[] | null) ?? [];
+  const rest = refs.filter((r) => r.interactionId !== interactionId);
+  if (rest.length !== refs.length) await deps.ctx.state.set(index, rest);
+}
+
+/**
+ * Drop the intents of an issue's cards that are gone from Paperclip: no
+ * longer in `listInteractions`. A cancelled card is dropped by `finishIntent`.
+ */
+export async function dropStaleIntents(deps: RelayDeps, issueId: string, interactions: IssueThreadInteraction[]): Promise<number> {
+  const refs = ((await deps.ctx.state.get(decisionIntentsKey(deps.companyId))) as IntentRef[] | null) ?? [];
+  const present = new Set(interactions.map((i) => i.id));
+  const stale = refs.filter((r) => r.issueId === issueId && !present.has(r.interactionId));
+  for (const ref of stale) await clearIntent(deps, ref.interactionId);
+  return stale.length;
+}
+
+/** The reject reason that a confirmation holds: trimmed, empty as null. */
+function storedReason(interaction: IssueThreadInteraction): string | null {
+  const result = interaction.result as { reason?: string | null } | null | undefined;
+  return result?.reason?.trim() || null;
 }
 
 /**
  * Finish the steps of a card answer that a crash cut off: the card holds the
  * answer of the saved intent, and the answer comment or `card_resolved` may
- * be missing. Writes the `Owner answer:` comment once (not when the owner
- * has it already), sends `card_resolved`, and deletes the intent. An intent
- * whose card holds another answer is deleted with no write. Returns true when
- * the card holds this intent's answer.
+ * be missing. Writes the `Owner answer:` comment once for the decision (the
+ * same step as the answer path), sends `card_resolved`, and deletes the
+ * intent. A card that holds another answer (another summary, another
+ * action, or another reject reason), or that is cancelled, only loses the
+ * intent. Returns true when the card holds this intent's answer.
  */
 export async function finishIntent(deps: RelayDeps, interaction: IssueThreadInteraction): Promise<boolean> {
-  const { ctx, companyId, config } = deps;
+  const { ctx, config } = deps;
   if (interaction.status === "pending") return false;
-  const key = decisionIntentKey(interaction.id);
-  const intent = (await ctx.state.get(key)) as DecisionIntent | null;
+  const intent = (await ctx.state.get(decisionIntentKey(interaction.id))) as DecisionIntent | null;
   if (!intent) return false;
-  const ours =
-    interaction.resolvedByUserId === config.ownerUserId &&
-    (interaction.kind === "ask_user_questions"
-      ? interaction.status === "answered" && interaction.result?.summaryMarkdown === intent.comment
-      : interaction.kind === "request_confirmation" && interaction.status === (intent.action === "accept" ? "accepted" : "rejected"));
+  let ours = interaction.resolvedByUserId === config.ownerUserId;
+  if (interaction.kind === "ask_user_questions") {
+    ours &&= interaction.status === "answered" && interaction.result?.summaryMarkdown === intent.comment;
+  } else if (interaction.kind === "request_confirmation") {
+    ours &&=
+      interaction.status === (intent.action === "accept" ? "accepted" : "rejected") &&
+      (intent.action === "accept" || storedReason(interaction) === (intent.reason ?? null));
+  } else {
+    ours = false;
+  }
   if (ours) {
-    const comments = await ctx.issues.listComments(interaction.issueId, companyId);
-    if (!comments.some((c) => c.authorUserId === config.ownerUserId && c.body === intent.comment)) {
-      await ownerComment(deps, interaction.issueId, intent.comment);
-    }
+    await answerCommentOnce(deps, decisionStepId(intent.decisionId), interaction.issueId, intent.comment);
     await sendCardResolved(deps, interaction);
     ctx.logger.info("Finished a decision answer that a failure cut off", { interactionId: interaction.id, decisionId: intent.decisionId });
   }
-  await ctx.state.delete(key);
+  await clearIntent(deps, interaction.id);
   return ours;
 }

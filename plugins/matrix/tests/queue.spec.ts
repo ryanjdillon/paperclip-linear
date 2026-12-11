@@ -7,6 +7,7 @@ import { enqueue, interactionItems, ownerQuestionItem, parseAnswer, readQueue, t
 import { reconcileCompany } from "../src/reconcile.js";
 import { syncCards, syncOwnerQuestion, type RelayDeps } from "../src/relay.js";
 import { DELIVERY_HEADER } from "../src/signing.js";
+import { decisionIntentKey, decisionIntentsKey } from "../src/state.js";
 import { handleOwnerChatWebhook } from "../src/webhook.js";
 import {
   askCard,
@@ -426,6 +427,138 @@ describe("the decision queue", () => {
     const env = { secrets: new SecretCache(), relayDeps: async () => deps };
     const body = { type: "answer", decisionId: "conf:conf-1", issueId: null, interactionId: null, choice: null, text: "no idea", matrixEventId: "$w" };
     expect(await handleOwnerChatWebhook(harness.ctx, delivery(body, { id: "d-q1" }), env, now)).toBe("bad_answer");
+  });
+});
+
+describe("decision intents", () => {
+  /** Make the record of the step after the card write fail once: the write works, the steps after it do not run. */
+  function failStepRecord(harness: Awaited<ReturnType<typeof setupHarness>>) {
+    const set = harness.ctx.state.set.bind(harness.ctx.state);
+    return vi.spyOn(harness.ctx.state, "set").mockImplementation(async (key, value) => {
+      if (key.stateKey.startsWith("matrix-event-resolved:")) throw new Error("state down");
+      return set(key, value);
+    });
+  }
+
+  /** The harness keeps no actor or result on a confirmation; the host does. Add them. */
+  function hostLikeConfirmations(harness: Awaited<ReturnType<typeof setupHarness>>) {
+    const respond = harness.ctx.issues.respondInteraction.bind(harness.ctx.issues);
+    return vi.spyOn(harness.ctx.issues, "respondInteraction").mockImplementation(async (issueId, interactionId, input, cid) => {
+      const result = await respond(issueId, interactionId, input, cid);
+      if (result.applied) {
+        Object.assign(result.interaction, {
+          resolvedByUserId: input.actorUserId,
+          result: { version: 1, outcome: input.action === "accept" ? "accepted" : "rejected", reason: input.reason ?? null },
+        });
+      }
+      return result;
+    });
+  }
+
+  function decisionMessage(decisionId: string, matrixEventId: string, extra: Record<string, unknown> = {}) {
+    const parsed = parseInbound({ type: "answer", decisionId, issueId: null, interactionId: null, choice: null, text: "2", matrixEventId, ...extra });
+    if ("problem" in parsed) throw new Error(parsed.problem);
+    return parsed.message;
+  }
+
+  const intent = (harness: Awaited<ReturnType<typeof setupHarness>>, id: string) => harness.ctx.state.get(decisionIntentKey(id));
+  const intents = (harness: Awaited<ReturnType<typeof setupHarness>>) => harness.ctx.state.get(decisionIntentsKey(companyId));
+
+  async function setup(interactions: IssueThreadInteraction[]) {
+    const harness = await setupHarness({ issues: [issue(taskId)], issueInteractions: interactions });
+    const hermes = fakeHermes();
+    const deps: RelayDeps = { ...relayDeps(harness, hermes.fetch), config: { ...config, queueLeads: ["cos"] } };
+    const comments = async () => (await harness.ctx.issues.listComments(taskId, companyId)).map((c) => c.body);
+    return { harness, hermes, deps, comments };
+  }
+
+  it("deletes the intent after a successful answer", async () => {
+    const { harness, deps } = await setup([askCard("card-1", taskId)]);
+    await syncCards(deps, taskId);
+    expect(await handleInbound(deps, decisionMessage("ask:card-1:q1", "$ok"))).toBe("decided");
+    expect(await intent(harness, "card-1")).toBeNull();
+    expect(await intents(harness)).toEqual([]);
+  });
+
+  it("finishes a cut-off answer when Hermes sends it again", async () => {
+    const { harness, deps, comments } = await setup([askCard("card-1", taskId)]);
+    await syncCards(deps, taskId);
+    const spy = failStepRecord(harness);
+    await expect(handleInbound(deps, decisionMessage("ask:card-1:q1", "$crash"))).rejects.toThrow("state down");
+    spy.mockRestore();
+    expect(await comments()).toEqual([]);
+    // The retry finds the card resolved: the not-found branch finishes the intent.
+    expect(await handleInbound(deps, decisionMessage("ask:card-1:q1", "$crash"))).toBe("already_resolved");
+    expect(await comments()).toEqual(["Owner answer: Bolt"]);
+    expect(await intent(harness, "card-1")).toBeNull();
+    // A later sync writes no second comment.
+    await syncCards(deps, taskId);
+    expect(await comments()).toEqual(["Owner answer: Bolt"]);
+  });
+
+  it("saves a confirmation intent with its reason, and recovers it", async () => {
+    const { harness, deps, comments } = await setup([confirmCard("conf-1", taskId)]);
+    hostLikeConfirmations(harness);
+    await syncCards(deps, taskId);
+    const spy = failStepRecord(harness);
+    const tap = decisionMessage("conf:conf-1", "$reject", { choice: { index: 2 }, text: " too expensive " });
+    await expect(handleInbound(deps, tap)).rejects.toThrow("state down");
+    spy.mockRestore();
+    expect(await intent(harness, "conf-1")).toEqual({
+      decisionId: "conf:conf-1",
+      issueId: taskId,
+      comment: "Owner answer: Hold\n\ntoo expensive",
+      action: "reject",
+      reason: "too expensive",
+    });
+    await syncCards(deps, taskId);
+    expect(await comments()).toEqual(["Owner answer: Hold\n\ntoo expensive"]);
+    expect(await intent(harness, "conf-1")).toBeNull();
+  });
+
+  it("writes no comment when the confirmation holds another reject reason", async () => {
+    const { harness, deps, comments } = await setup([confirmCard("conf-1", taskId)]);
+    const respond = hostLikeConfirmations(harness);
+    await syncCards(deps, taskId);
+    // The card write fails after the intent is saved; the owner then rejects in Paperclip with another reason.
+    respond.mockRejectedValueOnce(new Error("timeout"));
+    const tap = decisionMessage("conf:conf-1", "$reject", { choice: { index: 2 }, text: "too expensive" });
+    await expect(handleInbound(deps, tap)).rejects.toThrow("timeout");
+    expect(await intent(harness, "conf-1")).not.toBeNull();
+    await harness.ctx.issues.respondInteraction(taskId, "conf-1", { action: "reject", actorUserId: ownerUserId, reason: "wrong vendor" }, companyId);
+    await syncCards(deps, taskId);
+    expect(await comments()).toEqual([]);
+    expect(await intent(harness, "conf-1")).toBeNull();
+  });
+
+  it("writes no comment when the card holds a different answer", async () => {
+    const { harness, deps, comments } = await setup([askCard("card-1", taskId)]);
+    await syncCards(deps, taskId);
+    const answer = vi.spyOn(harness.ctx.issues, "answerQuestions").mockRejectedValueOnce(new Error("timeout"));
+    await expect(handleInbound(deps, decisionMessage("ask:card-1:q1", "$fail"))).rejects.toThrow("timeout");
+    answer.mockRestore();
+    expect(await intent(harness, "card-1")).not.toBeNull();
+    await harness.ctx.issues.answerQuestions(
+      taskId,
+      "card-1",
+      { answers: [{ questionId: "q1", optionIds: ["opt-a"] }], summaryMarkdown: "Owner answer: Acme", actorUserId: ownerUserId },
+      companyId,
+    );
+    await syncCards(deps, taskId);
+    expect(await comments()).toEqual([]);
+    expect(await intent(harness, "card-1")).toBeNull();
+  });
+
+  it("drops the intent of a card that is gone from Paperclip", async () => {
+    const { harness, deps } = await setup([askCard("card-1", taskId)]);
+    await harness.ctx.state.set(decisionIntentKey("card-gone"), { decisionId: "ask:card-gone:q1", issueId: taskId, comment: "x" });
+    await harness.ctx.state.set(decisionIntentsKey(companyId), [
+      { issueId: taskId, interactionId: "card-gone" },
+      { issueId: "issue-other", interactionId: "card-elsewhere" },
+    ]);
+    await syncCards(deps, taskId);
+    expect(await intent(harness, "card-gone")).toBeNull();
+    expect(await intents(harness)).toEqual([{ issueId: "issue-other", interactionId: "card-elsewhere" }]);
   });
 });
 

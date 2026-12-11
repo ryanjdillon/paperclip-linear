@@ -4,7 +4,7 @@ import { recordOnce, stableUuid } from "@ryanjdillon/paperclip-shared";
 import { interactionView, isOpen, isOwnerQuestion, ownerQuestionView, resolvedAnswer, type CardView } from "./cards.js";
 import { leadForAgent, leadForChatIssue, type MatrixConfig } from "./config.js";
 import type { HermesClient, OutboundMessage } from "./hermes.js";
-import { dropDecisions, enqueue, finishIntent, hasQueue, interactionItems, ownerQuestionItem, readQueue } from "./queue.js";
+import { dropDecisions, dropStaleIntents, enqueue, finishIntent, hasQueue, interactionItems, ownerQuestionItem, readQueue } from "./queue.js";
 import { openCardsKey, ownCommentKey, SELF_ACTOR_KEY, sentKey, type OpenCard, type OutboundSubject } from "./state.js";
 
 /**
@@ -195,6 +195,8 @@ export async function syncCards(deps: RelayDeps, issueId: string): Promise<CardR
   const interactions = await ctx.issues.listInteractions(issueId, companyId);
   let issue: Issue | null | undefined;
   let queued: Set<string> | undefined;
+  // An intent of a card that is gone from Paperclip can never finish.
+  if (config.queueLeads.length > 0) await dropStaleIntents(deps, issueId, interactions);
   for (const interaction of interactions) {
     const view = interactionView(interaction, config.ownerUserId);
     if (!view) continue;

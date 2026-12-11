@@ -72,7 +72,10 @@ works as before. A decision resolved anywhere else is dropped from the queue.
   answer. A card that is cancelled in between loses them.
 - The answer to a card is saved as an intent before the card write. When
   the write works and a later step fails, the next sync of the card writes
-  the missing `Owner answer:` comment once and sends `card_resolved`.
+  the missing `Owner answer:` comment once and sends `card_resolved`, but
+  only when the card holds that answer (for a confirmation, also the same
+  reject reason). The comment step is keyed on the decision, so a recovery
+  and a retry of Hermes write one comment.
 - The message counter of a queue is saved before each send, so a failure
   after a send never makes a later message reuse its delivery id.
 - Only an active queue takes answers. In a paused or idle room no answer

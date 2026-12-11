@@ -132,7 +132,11 @@ The design is in [ADR 0002](docs/adr/0002-decision-queue.md).
   plugin saves the answer as an intent. When the write works and a later
   step fails, the next sync of the card (an event, a retry, or the
   reconcile job) finds the card with this answer, writes the missing
-  `Owner answer:` comment once, and sends `card_resolved`.
+  `Owner answer:` comment once for the decision, and sends
+  `card_resolved`. "This answer" is the same summary for questions, and
+  the same action and reject reason (trimmed; empty is none) for a
+  confirmation. A card with another answer, a cancelled card, or a card
+  that is gone from Paperclip only loses the intent.
 - On upgrade, the cards and owner questions that are open already go into
   the queue and come again as decisions. This is expected.
 
