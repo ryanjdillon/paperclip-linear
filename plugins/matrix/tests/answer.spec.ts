@@ -4,6 +4,7 @@ import {
   askCard,
   companyId,
   confirmCard,
+  cosAgentId,
   delivery,
   fakeHermes,
   issue,
@@ -87,6 +88,49 @@ describe("answers from Matrix", () => {
     expect(hermes.requests.map((r) => r.body)).toEqual([
       { type: "card_resolved", issueId: "issue-oq-1", interactionId: null, answer: "Start (recommended): the CoS opens the POC sprint." },
     ]);
+  });
+
+  it("wakes the agent that asked the owner question, once for each Matrix event", async () => {
+    const { harness, env } = await setup();
+    const wakes: Array<{ agentId: string; prompt: string }> = [];
+    harness.ctx.agents.invoke = async (agentId, _companyId, opts) => {
+      wakes.push({ agentId, prompt: opts.prompt });
+      return { runId: "run-1" };
+    };
+    expect(await handleOwnerChatWebhook(harness.ctx, answer({ issueId: "issue-oq-1", choice: { index: 2 } }), env, now)).toBe("commented");
+    expect(await handleOwnerChatWebhook(harness.ctx, answer({ issueId: "issue-oq-1", choice: { index: 2 } }, "d-1b"), env, now)).toBe("commented");
+    expect(wakes).toHaveLength(2);
+    expect(wakes[0]).toEqual({ agentId: cosAgentId, prompt: expect.stringContaining("issue id issue-oq-1") });
+    expect(wakes[0].prompt).not.toContain("Wait");
+  });
+
+  it("does not wake an agent for a card answer: the host wakes the asker", async () => {
+    const { harness, env } = await setup({ issueInteractions: [askCard("card-1", taskId)] });
+    let invoked = 0;
+    harness.ctx.agents.invoke = async () => {
+      invoked++;
+      return { runId: "run-1" };
+    };
+    await handleOwnerChatWebhook(harness.ctx, answer({ interactionId: "card-1", choice: { index: 1 } }), env, now);
+    expect(invoked).toBe(0);
+  });
+
+  it("writes the missing comment on the retry when the card answer worked and the comment failed", async () => {
+    const { harness, hermes, env, comments, card } = await setup({ issueInteractions: [askCard("card-1", taskId)] });
+    const create = harness.ctx.issues.createComment;
+    harness.ctx.issues.createComment = async () => {
+      throw new Error("comment write failed");
+    };
+    const msg = answer({ interactionId: "card-1", choice: { index: 2 } });
+    await expect(handleOwnerChatWebhook(harness.ctx, msg, env, now)).rejects.toThrow("comment write failed");
+    expect((await card("card-1"))?.status).toBe("answered");
+    expect(await comments()).toHaveLength(0);
+    harness.ctx.issues.createComment = create;
+    expect(await handleOwnerChatWebhook(harness.ctx, msg, env, now)).toBe("answered");
+    expect((await comments()).map((c) => c.body)).toEqual(["Owner answer: Bolt"]);
+    expect(await handleOwnerChatWebhook(harness.ctx, answer({ interactionId: "card-1", choice: { index: 2 } }, "d-2"), env, now)).toBe("already_resolved");
+    expect(await comments()).toHaveLength(1);
+    expect(hermes.requests.filter((r) => r.body.type === "card_resolved")).toHaveLength(1);
   });
 
   it("refuses an option index the card does not have, and writes nothing", async () => {

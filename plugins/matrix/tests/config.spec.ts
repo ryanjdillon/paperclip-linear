@@ -53,6 +53,7 @@ describe("manifest", () => {
         "issue.comments.create_human_attributed",
         "issue.interactions.read",
         "issue.interactions.respond",
+        "agents.invoke",
         "plugin.state.read",
         "plugin.state.write",
         "jobs.schedule",
