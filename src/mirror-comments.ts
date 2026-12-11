@@ -13,8 +13,8 @@ import { outboundKey } from "./status.js";
  * Two kinds of comment go out:
  *
  * - An agent's comment, on a mirror of any rule.
- * - The owner's answer on an owner item: a comment by a person, or by an
- *   actor in `ownerQueue.answerActorIds` (for example a relay that answers
+ * - The owner's answer on an owner item: a comment by the owner
+ *   (`ownerQueue.paperclipUserId`), or by an actor in `ownerQueue.answerActorIds` (for example a relay that answers
  *   for the owner). The allowlist comes first, so a relay that comments as an
  *   agent is posted once, as an answer.
  *
@@ -47,9 +47,10 @@ type CommentKind = "agent" | "answer";
  */
 function commentKind(event: PluginEvent, record: MirrorRecord, config: LinearConfig): CommentKind | null {
   if (recordRule(record) === "owner") {
-    const allowed = config.ownerQueue?.answerActorIds ?? [];
-    if (event.actorId && allowed.includes(event.actorId)) return "answer";
-    if (event.actorType === "user") return "answer";
+    const queue = config.ownerQueue;
+    if (event.actorId && (queue?.answerActorIds ?? []).includes(event.actorId)) return "answer";
+    // Only the owner's own comment is an answer; other people's stay in Paperclip.
+    if (event.actorType === "user" && queue && event.actorId === queue.paperclipUserId) return "answer";
   }
   return event.actorType === "agent" ? "agent" : null;
 }
@@ -78,12 +79,24 @@ export async function handleMirrorComment(deps: MirrorDeps, event: PluginEvent):
   // A closed mirror, or an owner item that went back to an agent, does not
   // wait on Linear any more; more comments there are noise.
   if (record.closed || record.movedAwayAt) return "skipped";
+  // Without the comment id, the newest comment can be another actor's; then
+  // the kind and the outbound key would belong to the wrong comment.
   const commentId = (event.payload as { commentId?: unknown } | undefined)?.commentId;
+  if (typeof commentId !== "string") return "skipped";
   const comments = await ctx.issues.listComments(event.entityId, companyId);
-  const comment = typeof commentId === "string" ? comments.find((c) => c.id === commentId) : comments.at(-1);
+  const comment = comments.find((c) => c.id === commentId);
   if (!comment?.body?.trim()) return "skipped";
   // The import's own comment, whatever its actor: never send it back.
-  if (isImportedCommentBody(comment.body)) return "skipped";
+  if (isImportedCommentBody(comment.body)) {
+    if (event.actorType !== "plugin") {
+      ctx.logger.debug("Skipped a comment with the import's first line from an actor that is not the plugin", {
+        issueId: event.entityId,
+        commentId,
+        actorType: event.actorType,
+      });
+    }
+    return "skipped";
+  }
   if (config.mode === "observe") {
     ctx.logger.info("Observe mode: would post a comment to a mirrored issue", { issueId: event.entityId, commentId: comment.id, kind });
     return "observed";

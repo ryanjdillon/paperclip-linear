@@ -69,7 +69,7 @@ Then set the paperclip-linear configuration for the company:
 | `ownerQueue.teamId` | The Linear team id that owner items are created in (required) |
 | `ownerQueue.assigneeLinearUserId` | Your Linear user id (required). Owner items are assigned to this user, and only comments by this user wake an agent |
 | `ownerQueue.paperclipUserId` | Your Paperclip user id (required). Only issues assigned to this user are owner items |
-| `ownerQueue.answerActorIds` | Optional list of Paperclip actor ids whose comments on an owner item are your answers, for example a relay that answers for you. A person's comment is an answer without it. Empty by default |
+| `ownerQueue.answerActorIds` | Optional list of Paperclip actor ids whose comments on an owner item are your answers, for example a relay that answers for you. Your own comment is an answer without it. Empty by default |
 | `ownerQueue.labelId`, `ownerQueue.labelName` | Optional label for owner items, by id or by name (a team label wins over a workspace label); give one, not both |
 | `mirrorTeams` | Optional. Linear teams that agents may file issues in with a `linear:<TEAM>` label ([below](#teams-for-agent-issues)). Leave it out, or empty, to keep this off |
 
