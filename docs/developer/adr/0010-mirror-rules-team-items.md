@@ -46,7 +46,13 @@ A second rule, the **team rule**, takes a Paperclip issue that:
 Its Linear issue goes to that team, with no assignee and the team's
 configured label. When an ancestor of the issue, within 10 parents, came
 from Linear (an intake task) or is mirrored already, the Linear issue is a
-sub-issue of that ancestor's Linear issue. The Linear id comes from another
+sub-issue of that ancestor's Linear issue. When the nearest such ancestor
+will be mirrored but has no Linear issue yet (its record is pending, or it
+has no record), the child waits, and a later run creates it as a sub-issue.
+The wait ends 24 hours (the create backoff) after the ancestor's record, or
+after the ancestor's creation when it has no record. Then the walk passes
+over that ancestor to the next one, so a create that keeps failing does not
+hold the child for ever. The Linear id comes from another
 seed than the owner rule's.
 
 A comment by the owner (`ownerQueue.assigneeLinearUserId`) on a team

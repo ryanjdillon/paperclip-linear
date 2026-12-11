@@ -7,7 +7,7 @@ import manifest from "../src/manifest.js";
 import { reconcileMirrors, syncMirror } from "../src/mirror.js";
 import { clearMirrorCaches, ownerMirrorKey, type MirrorRecord } from "../src/mirror-state.js";
 import { ownerIssueUuid } from "../src/owner-rule.js";
-import { isTeamItem, teamIssueUuid, teamKeys } from "../src/team-rule.js";
+import { ANCESTOR_WAIT_MS, isTeamItem, teamIssueUuid, teamKeys } from "../src/team-rule.js";
 import { handleOwnerEvent, tokenSources } from "../src/worker.js";
 import { companyId, config, fakeLinear, ownerIssue } from "./fakes.js";
 
@@ -241,5 +241,50 @@ describe("team rule retries", () => {
     expect(linear.createInputs).toEqual([expect.objectContaining({ teamId: "team-bry" })]);
     expect(linear.createInputs[0]).not.toHaveProperty("labelIds");
     expect(harness.logs.some((l) => l.message.includes("points at another team"))).toBe(true);
+  });
+});
+
+describe("team rule parent order", () => {
+  let harness: ReturnType<typeof createTestHarness>;
+  let linear: ReturnType<typeof fakeLinear>;
+  let deps: { ctx: typeof harness.ctx; linear: typeof linear.api; companyId: string; config: LinearConfig };
+
+  beforeEach(() => {
+    clearMirrorCaches();
+    harness = createTestHarness({ manifest });
+    linear = fakeLinear({ labels: [], projectId: null });
+    deps = { ctx: harness.ctx, linear: linear.api, companyId, config: teamConfig() };
+  });
+
+  it("waits for a new ancestor that will be mirrored, then creates the sub-issue", async () => {
+    const now = new Date();
+    harness.seed({ issues: [teamIssue("pc-parent", { createdAt: now }), teamIssue("pc-child", { parentId: "pc-parent" })] });
+    const child = (await harness.ctx.issues.get("pc-child", companyId))!;
+    expect(await syncMirror(deps, child)).toBe("not_owner_item");
+    expect(linear.createInputs).toEqual([]);
+    expect(harness.logs.some((l) => l.level === "warn")).toBe(false);
+    await syncMirror(deps, (await harness.ctx.issues.get("pc-parent", companyId))!);
+    expect(await syncMirror(deps, child)).toBe("created");
+    expect(linear.createInputs[1]).toMatchObject({ parentId: teamIssueUuid(companyId, "pc-parent") });
+  });
+
+  it("passes over an ancestor whose create has failed for longer than the wait", async () => {
+    const watch = ownerIssue("pc-watch", { assigneeUserId: null, assigneeAgentId: "agent-ra", originKind: ORIGIN_KIND, originId: "lin-bus-32" });
+    harness.seed({ issues: [watch, teamIssue("pc-parent", { parentId: "pc-watch" }), teamIssue("pc-child", { parentId: "pc-parent" })] });
+    const old = new Date(Date.now() - ANCESTOR_WAIT_MS - 1000).toISOString();
+    await harness.ctx.state.set(ownerMirrorKey("pc-parent"), {
+      companyId, paperclipIssueId: "pc-parent", linearIssueId: "lin-x", status: "pending", rule: "team", teamId: "team-bry", createdAt: old, attempts: 3,
+    } satisfies MirrorRecord);
+    expect(await syncMirror(deps, (await harness.ctx.issues.get("pc-child", companyId))!)).toBe("created");
+    expect(linear.createInputs[0]).toMatchObject({ parentId: "lin-bus-32" });
+  });
+
+  it("waits while an ancestor's record is pending and young", async () => {
+    harness.seed({ issues: [teamIssue("pc-parent"), teamIssue("pc-child", { parentId: "pc-parent" })] });
+    await harness.ctx.state.set(ownerMirrorKey("pc-parent"), {
+      companyId, paperclipIssueId: "pc-parent", linearIssueId: "lin-x", status: "pending", rule: "team", teamId: "team-bry", createdAt: new Date().toISOString(),
+    } satisfies MirrorRecord);
+    expect(await syncMirror(deps, (await harness.ctx.issues.get("pc-child", companyId))!)).toBe("not_owner_item");
+    expect(linear.createInputs).toEqual([]);
   });
 });
