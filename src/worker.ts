@@ -4,13 +4,14 @@ import { HANDLED_COMMENT_ACTIONS, handleCommentEvent, type CommentPayload } from
 import { HANDLED_SESSION_ACTIONS, handleAgentSessionEvent, type AgentSessionPayload } from "./intake.js";
 import { AppTokenSource, LinearApi, type Fetch } from "./linear/api.js";
 import {
-  handleOwnerIssueEvent,
-  OWNER_EVENTS,
-  reconcileOwnerQueue,
-  resetOwnerBackoff,
-  syncOwnerItem,
-  type OwnerIssuePayload,
-} from "./owner-queue.js";
+  handleMirrorIssueEvent,
+  MIRROR_EVENTS,
+  mirrorRules,
+  reconcileMirrors,
+  resetMirrorBackoff,
+  syncMirror,
+  type MirrorIssuePayload,
+} from "./mirror.js";
 import { COMPANIES_KEY, RECONCILE_JOB, reconcileCompany } from "./reconcile.js";
 import { handleStatusEvent, STATUS_EVENTS } from "./status.js";
 import { checkDelivery, firstDelivery } from "./linear/webhook.js";
@@ -69,8 +70,8 @@ export function isHandledDelivery(body: unknown): boolean {
   if (typeof action !== "string") return false;
   if (type === "AgentSessionEvent") return HANDLED_SESSION_ACTIONS.includes(action);
   if (type === "Comment") return HANDLED_COMMENT_ACTIONS.includes(action);
-  // Only a state change can close an owner item (ADR 0009). Most issue
-  // updates change other fields and are answered at once.
+  // Only a state change can close a mirrored issue (ADR 0009, ADR 0010).
+  // Most issue updates change other fields and are answered at once.
   if (type === "Issue") return action === "update" && isStateChange(updatedFrom);
   return false;
 }
@@ -111,9 +112,9 @@ export async function handleLinearWebhook(
     context.logger.warn("Linear plugin is not configured for this company", { companyId, problems: parsed.problems });
     return "not_configured";
   }
-  // Issue state changes matter only for owner items: without the queue, skip
-  // them before the secret resolve and the delivery record.
-  if ((input.parsedBody as { type?: unknown }).type === "Issue" && !parsed.config.ownerQueue) return "ignored_type";
+  // Issue state changes matter only for mirrored issues: without a mirror
+  // rule, skip them before the secret resolve and the delivery record.
+  if ((input.parsedBody as { type?: unknown }).type === "Issue" && mirrorRules(parsed.config).length === 0) return "ignored_type";
   const ref = parsed.config.webhookSecret;
   const secretKey = `${companyId}:${ref.secretId}:${ref.version ?? "latest"}`;
   const resolve = () => context.secrets.resolve(ref, { companyId, configPath: "webhookSecret" });
@@ -148,7 +149,7 @@ export async function handleLinearWebhook(
       const outcome = await handleCommentEvent(deps, input.parsedBody as CommentPayload);
       context.logger.info("Handled a Linear comment", { companyId, outcome });
     } else if (type === "Issue") {
-      const outcome = await handleOwnerIssueEvent(deps, input.parsedBody as OwnerIssuePayload);
+      const outcome = await handleMirrorIssueEvent(deps, input.parsedBody as MirrorIssuePayload);
       context.logger.info("Handled a Linear issue state change", { companyId, outcome });
     } else {
       const outcome = await handleAgentSessionEvent(deps, input.parsedBody as AgentSessionPayload);
@@ -173,9 +174,9 @@ export async function runReconcile(context: PluginContext, now: number, fetch: F
       const linear = await linearFor(context, companyId, parsed.config, fetch);
       const report = await reconcileCompany(context, linear, companyId, parsed.config, now);
       context.logger.info("Reconciled with Linear", { companyId, mode: parsed.config.mode, ...report });
-      if (parsed.config.ownerQueue) {
-        const owner = await reconcileOwnerQueue({ ctx: context, linear, companyId, config: parsed.config }, now);
-        context.logger.info("Reconciled the owner queue", { companyId, mode: parsed.config.mode, ...owner });
+      if (mirrorRules(parsed.config).length > 0) {
+        const mirrors = await reconcileMirrors({ ctx: context, linear, companyId, config: parsed.config }, now);
+        context.logger.info("Reconciled the mirrored issues", { companyId, mode: parsed.config.mode, ...mirrors });
       }
     } catch (error) {
       context.logger.error("Reconcile failed for a company", { companyId, error: String(error) });
@@ -184,19 +185,19 @@ export async function runReconcile(context: PluginContext, now: number, fetch: F
 }
 
 /**
- * Sync the owner item of one Paperclip issue event (ADR 0009). The handler
- * reads the issue again, so it does not depend on the event payload's
- * fields. A company without `ownerQueue` costs one config read.
+ * Sync the mirror of one Paperclip issue event (ADR 0009, ADR 0010). The
+ * handler reads the issue again, so it does not depend on the event
+ * payload's fields. A company with no mirror rule costs one config read.
  */
 export async function handleOwnerEvent(context: PluginContext, event: PluginEvent, fetch: Fetch): Promise<void> {
   try {
     if (!event.entityId) return;
     const parsed = parseConfig(await context.config.get(event.companyId));
-    if ("problems" in parsed || !parsed.config.ownerQueue) return;
+    if ("problems" in parsed || mirrorRules(parsed.config).length === 0) return;
     const issue = await context.issues.get(event.entityId, event.companyId);
     if (!issue) return;
     const linear = await linearFor(context, event.companyId, parsed.config, fetch);
-    const outcome = await syncOwnerItem({ ctx: context, linear, companyId: event.companyId, config: parsed.config }, issue);
+    const outcome = await syncMirror({ ctx: context, linear, companyId: event.companyId, config: parsed.config }, issue);
     if (outcome !== "not_owner_item" && outcome !== "unchanged") {
       context.logger.info("Synced an owner item", { eventType: event.eventType, issueId: issue.id, outcome });
     }
@@ -230,7 +231,7 @@ const plugin = definePlugin({
         }
       });
     }
-    for (const eventType of OWNER_EVENTS) {
+    for (const eventType of MIRROR_EVENTS) {
       context.events.on(eventType, (event) => handleOwnerEvent(context, event, hostFetch(context)));
     }
   },
@@ -246,9 +247,9 @@ const plugin = definePlugin({
       await ctx.state.set(organizationKey(parsed.config.linearOrganizationId), change.companyId);
       const companies = ((await ctx.state.get(COMPANIES_KEY)) as string[] | null) ?? [];
       if (!companies.includes(change.companyId)) await ctx.state.set(COMPANIES_KEY, [...companies, change.companyId]);
-      // A config fix (team, assignee, label) ends the create backoff of owner items.
-      const reset = await resetOwnerBackoff(ctx, change.companyId);
-      if (reset > 0) ctx.logger.info("Reset the create backoff of owner items after a config change", { companyId: change.companyId, reset });
+      // A config fix (team, assignee, label) ends the create backoff of mirrored issues.
+      const reset = await resetMirrorBackoff(ctx, change.companyId);
+      if (reset > 0) ctx.logger.info("Reset the create backoff of mirrored issues after a config change", { companyId: change.companyId, reset });
     }
   },
 
