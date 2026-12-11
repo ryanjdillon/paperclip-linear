@@ -1,26 +1,58 @@
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
+import { isImportedCommentBody } from "./comments.js";
+import type { LinearConfig } from "./config.js";
 import { ruleFor, type MirrorDeps } from "./mirror.js";
-import { ownerMirrorKey, type MirrorRecord } from "./mirror-state.js";
+import { ownerMirrorKey, recordRule, type MirrorRecord } from "./mirror-state.js";
 import { outboundKey } from "./status.js";
 
 /**
- * Agent comments on a mirrored issue go to its Linear issue (ADR 0010). The
- * comment import (ADR 0008) brings people's Linear comments the other way;
- * together they make a thread on both sides.
+ * Paperclip comments on a mirrored issue go to its Linear issue (ADR 0010).
+ * The comment import (ADR 0008) brings people's Linear comments the other
+ * way; together they make a thread on both sides.
  *
- * The loop guard has two halves. Only comments that an agent wrote go out:
- * a comment that the import added is the plugin's, and a person's Paperclip
- * comment is not sent. The plugin writes to Linear as the app, and the
- * import skips the app's comments.
+ * Two kinds of comment go out:
+ *
+ * - An agent's comment, on a mirror of any rule.
+ * - The owner's answer on an owner item: a comment by a person, or by an
+ *   actor in `ownerQueue.answerActorIds` (for example a relay that answers
+ *   for the owner). The allowlist comes first, so a relay that comments as an
+ *   agent is posted once, as an answer.
+ *
+ * The loop guard has two halves. A comment that the import added never goes
+ * out: its actor is the plugin, and its text has the import's first line. The
+ * plugin writes to Linear as the app, and the import skips the app's
+ * comments.
  */
 
 export type MirrorCommentOutcome = "ignored" | "unlinked" | "skipped" | "duplicate" | "observed" | "posted";
 
-/** The outbound key of an agent comment sent to a mirrored issue. */
+/**
+ * The outbound key of a Paperclip comment sent to a mirrored issue. Both
+ * kinds of comment use it, so one comment is posted once at most.
+ */
 export const mirrorCommentOutbound = (paperclipCommentId: string) => `mirror-comment:${paperclipCommentId}`;
 
-/** The text that the Linear comment starts with, so readers see where it came from. */
+/** The text that an agent's comment starts with in Linear, so readers see where it came from. */
 export const MIRROR_COMMENT_PREFIX = "From the Paperclip agent:";
+
+/** The text that the owner's answer starts with in Linear. */
+export const OWNER_ANSWER_PREFIX = "Owner answer (in Paperclip):";
+
+type CommentKind = "agent" | "answer";
+
+/**
+ * What a comment is, from its actor and the mirror's rule; null when it stays
+ * in Paperclip. Answers are for owner items only: a team issue is agent work,
+ * and people discuss it in Linear.
+ */
+function commentKind(event: PluginEvent, record: MirrorRecord, config: LinearConfig): CommentKind | null {
+  if (recordRule(record) === "owner") {
+    const allowed = config.ownerQueue?.answerActorIds ?? [];
+    if (event.actorId && allowed.includes(event.actorId)) return "answer";
+    if (event.actorType === "user") return "answer";
+  }
+  return event.actorType === "agent" ? "agent" : null;
+}
 
 /**
  * Post one Paperclip `issue.comment.created` event to the Linear issue of a
@@ -31,12 +63,14 @@ export const MIRROR_COMMENT_PREFIX = "From the Paperclip agent:";
 export async function handleMirrorComment(deps: MirrorDeps, event: PluginEvent): Promise<MirrorCommentOutcome> {
   const { ctx, linear, companyId, config } = deps;
   if (event.eventType !== "issue.comment.created" || !event.entityId) return "ignored";
-  if (event.actorType !== "agent") return "skipped";
   const record = (await ctx.state.get(ownerMirrorKey(event.entityId))) as MirrorRecord | null;
   if (!record || record.companyId !== companyId) return "unlinked";
+  const kind = commentKind(event, record, config);
+  if (!kind) return "skipped";
   if (record.status !== "linked") {
-    ctx.logger.info("An agent commented on a mirrored issue that Linear has not confirmed; the comment stays in Paperclip", {
+    ctx.logger.info("A comment on a mirrored issue that Linear has not confirmed stays in Paperclip", {
       issueId: event.entityId,
+      kind,
     });
     return "unlinked";
   }
@@ -48,13 +82,16 @@ export async function handleMirrorComment(deps: MirrorDeps, event: PluginEvent):
   const comments = await ctx.issues.listComments(event.entityId, companyId);
   const comment = typeof commentId === "string" ? comments.find((c) => c.id === commentId) : comments.at(-1);
   if (!comment?.body?.trim()) return "skipped";
+  // The import's own comment, whatever its actor: never send it back.
+  if (isImportedCommentBody(comment.body)) return "skipped";
   if (config.mode === "observe") {
-    ctx.logger.info("Observe mode: would post an agent comment to a mirrored issue", { issueId: event.entityId, commentId: comment.id });
+    ctx.logger.info("Observe mode: would post a comment to a mirrored issue", { issueId: event.entityId, commentId: comment.id, kind });
     return "observed";
   }
   const key = outboundKey(mirrorCommentOutbound(comment.id));
   if ((await ctx.state.get(key)) !== null) return "duplicate";
-  await ctx.state.set(key, { at: event.occurredAt, linearIssueId: record.linearIssueId });
-  await linear.createComment(record.linearIssueId, `${MIRROR_COMMENT_PREFIX}\n\n${comment.body}`);
+  await ctx.state.set(key, { at: event.occurredAt, linearIssueId: record.linearIssueId, kind });
+  const prefix = kind === "answer" ? OWNER_ANSWER_PREFIX : MIRROR_COMMENT_PREFIX;
+  await linear.createComment(record.linearIssueId, `${prefix}\n\n${comment.body}`);
   return "posted";
 }

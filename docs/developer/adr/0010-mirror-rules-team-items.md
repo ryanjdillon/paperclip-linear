@@ -89,6 +89,32 @@ that Linear has not confirmed stays in Paperclip, and the reconcile job does
 not send it later. A mirror that is closed on either side, or an owner item
 that went back to an agent, gets no more agent comments.
 
+**The owner's answers (amendment, 2026-12-11).** On an owner item, the
+owner's answer given in Paperclip also goes to Linear, after the line "Owner
+answer (in Paperclip):", so the Linear issue shows the question and the
+answer. An answer is a comment by a person (`actorType: user`), or by an
+actor whose id is in `ownerQueue.answerActorIds` (empty by default). The list
+is for a relay that answers for the owner with its own key; its actor type is
+not fixed. The list comes before the agent rule: a listed actor that
+comments as an agent is posted once, as an answer. Both kinds use the same
+outbound key, so one comment is posted once at most.
+
+- A comment that the import added is never sent, whatever its actor: its
+  first line has the import's shape (`isImportedCommentBody`). The import's
+  own actor is the plugin, with a per-install id that the worker does not
+  know, so the text is the guard.
+- Answers are for owner items only. A team issue is agent work, and people
+  discuss it in Linear, so a person's Paperclip comment on it stays there.
+- The pending, closed and moved-away rules of agent comments apply.
+- An answer to a question card (`/interactions/:id/respond`) sends no
+  plugin event in Paperclip v2026.1117.0. The route logs the activity
+  `issue.thread_interaction_answered` (`server/src/routes/issues.ts`
+  18420-18446), and the activity log sends a plugin event only for an action
+  in `PLUGIN_EVENT_TYPES` or its own map (`server/src/services/activity-log.ts`
+  19-33, 45-47). That action is in neither, and the answer adds no comment.
+  So a card answer reaches Linear only when someone also writes it as a
+  comment.
+
 ## Alternatives considered
 
 - **An agent tool that creates Linear issues.** Needs an agent credential
@@ -106,7 +132,9 @@ that went back to an agent, gets no more agent comments.
   the control; an agent cannot name a team outside it.
 - Edits of the Paperclip title or description after the create do not go to
   Linear. Agent comments do, for both rules; before this record, agents'
-  comments on owner items stayed in Paperclip.
+  comments on owner items stayed in Paperclip. The owner's Paperclip
+  comments on owner items go too; question-card answers do not, until
+  Paperclip sends an event for them.
 - To be confirmed by a live run: that Linear takes a parent in another team
   (for example a BRY issue under a BUS task). If it refuses, the create
   fails and backs off like any failed create, and the log names the rule.

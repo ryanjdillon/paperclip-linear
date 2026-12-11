@@ -119,7 +119,7 @@ export async function handleCommentEvent(
     await ctx.state.set(commentKey(commentId), record);
     const author = comment.author;
     const role = "link" in linked ? delegatedRole(author, linked.link) : mirrorRole(author, rule);
-    const body = `${author.name} (${role}; linear:${author.id}) commented in Linear (${comment.url}):\n\n${comment.body}`;
+    const body = importedCommentBody(author.name, role, author.id, comment.url, comment.body);
     let created;
     try {
       created = await ctx.issues.createComment(task.id, body, companyId);
@@ -269,4 +269,24 @@ async function linkedTask(
 
 function time(value: Date | string | null | undefined): number {
   return value ? new Date(value).getTime() : 0;
+}
+
+/**
+ * The Paperclip text of a comment imported from Linear. The first line names
+ * the Linear author and the source, so readers and agents know where it came
+ * from. `isImportedCommentBody` reads the same shape back.
+ */
+export function importedCommentBody(authorName: string, role: string, authorId: string, url: string, body: string): string {
+  return `${authorName} (${role}; linear:${authorId}) commented in Linear (${url}):\n\n${body}`;
+}
+
+const IMPORTED_FIRST_LINE = /^[^\n]* \([^\n]*; linear:[^)\n]+\) commented in Linear \([^\n]*\):(\n|$)/;
+
+/**
+ * True for a Paperclip comment that the import added. The outbound paths use
+ * it, so an imported comment never goes back to Linear, also when its actor
+ * is on an allowlist.
+ */
+export function isImportedCommentBody(body: string): boolean {
+  return IMPORTED_FIRST_LINE.test(body);
 }

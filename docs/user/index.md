@@ -74,9 +74,15 @@ plugin does it for them (ADR 0009).
   person, issues that you created, and closed issues are not owner items. Later edits of the Paperclip title or
   description do not go to Linear.
 - An agent's comment on the Paperclip issue goes to the Linear issue, after
-  the line "From the Paperclip agent:" (ADR 0010). People's Paperclip
-  comments do not. After a close on either side, or after the issue went
-  back to an agent, agent comments stay in Paperclip.
+  the line "From the Paperclip agent:" (ADR 0010).
+- Your answer in Paperclip goes there too, after the line "Owner answer (in
+  Paperclip):": a comment by a person, or by an actor in
+  `ownerQueue.answerActorIds` (for example a relay that answers for you).
+  It does not wake anyone. An answer to a question card goes to Linear only
+  when it is also written as a comment, because Paperclip sends no event
+  for a card answer.
+- After a close on either side, or after the issue went back to an agent,
+  these comments stay in Paperclip.
 
 ## Issues that agents file in a team
 

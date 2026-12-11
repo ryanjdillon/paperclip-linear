@@ -230,8 +230,10 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
   owner items are by the app, so the comment import skips them.
 - An agent comment on a mirrored issue goes to Linear with the key
   `mirror-comment:<Paperclip comment id>` in `outbound`, recorded before the
-  call (ADR 0010). Only `actorType: agent` comments go out, so imported
-  comments do not echo.
+  call (ADR 0010). On an owner item, the owner's answer (a person's comment,
+  or one by an actor in `ownerQueue.answerActorIds`) goes out with the same
+  key. A comment whose text has the import's first line never goes out, so
+  imported comments do not echo.
 - Paperclip writes made by the plugin have `actorType: plugin`, and the event
   handlers ignore them.
 - Every wakeup passes an idempotency key.
