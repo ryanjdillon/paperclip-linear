@@ -11,6 +11,9 @@ A Paperclip plugin that lets the owner chat with Paperclip's leads in Matrix
   `request_confirmation`), and an owner question, go to the lead's room with
   numbered options. The owner's tap answers it in Paperclip. An answer to
   an owner question wakes the agent that asked it.
+- In a room with a decision queue (`queueLeads`, default `cos`), these
+  decisions go to the owner one at a time. The owner answers with `1`,
+  `1, 2` or own words, and then gets the next one. See "The decision queue".
 
 The design and its decisions are in [docs](docs/index.md). It uses the
 shared code in [packages/shared](../../packages/shared/README.md).
@@ -30,6 +33,7 @@ shared code in [packages/shared](../../packages/shared/README.md).
 | `hermesUrl` | Where the plugin sends messages. Default `https://hermes.dillonteknisk.no/webhooks/paperclip`; it must be https. |
 | `inboundSecret` | A secret ref: the HMAC secret that Hermes signs its messages to the plugin with. |
 | `outboundSecret` | A secret ref: the HMAC secret that the plugin signs its messages to Hermes with. |
+| `queueLeads` | The leads whose room has a decision queue. Default `["cos"]` (only when the config has a `cos` lead). `[]` turns the queue off: each card then goes to the room at once, as before. |
 
 Two leads can name one agent. The owner questions and cards of that agent
 then go to the lead whose name is first in sort order.
@@ -48,7 +52,7 @@ then go to the lead whose name is first in sort order.
 | `issue.interactions.read` | List the cards on an issue. |
 | `issue.interactions.respond` | Accept or reject a confirmation (`respondInteraction`), and answer questions (`answerQuestions`, the patched SDK; see [the patches page](../../docs/paperclip-patches.md)). |
 | `agents.invoke` | Wake the agent that asked an owner question, after the owner's answer. The question is assigned to the owner, so the owner's comment wakes no agent. The plugin invokes only the issue's `createdByAgentId`, with a fixed prompt that holds no text from the owner, at most 6 times an hour for each issue. |
-| `plugin.state.read`, `plugin.state.write` | Delivery dedupe, the Matrix event claims, the sent-state of each message, the open-card index, and the plugin's own comment ids. |
+| `plugin.state.read`, `plugin.state.write` | Delivery dedupe, the Matrix event claims, the sent-state of each message, the open-card index, the plugin's own comment ids, and the decision queue of each queue lead. |
 | `jobs.schedule` | The 15-minute reconcile job. |
 | `http.outbound` | Send messages to Hermes through the host's `http.fetch`. |
 
@@ -61,7 +65,70 @@ answer and `summaryMarkdown` in the card's result and writes no comment of
 its own (`answerQuestions` in Paperclip v2026.1117.0). The host's
 question-response delivery wakes the agent that asked the card.
 
-## The contract with Hermes (v1.1)
+## The decision queue
+
+A lead in `queueLeads` gets the owner's decisions one at a time (DIL-1158).
+The design is in [ADR 0002](docs/adr/0002-decision-queue.md).
+
+- **A decision** is an owner question (in the owner-approval format), a
+  pending `request_confirmation` card, or one question of a pending
+  `ask_user_questions` card, addressed to the owner. A card with more
+  questions gives one decision for each question.
+- **The order** is the deadline (the `**Deadline:**` line of an owner
+  question; no deadline is last), then the age (oldest first).
+- **One decision at a time.** The plugin sends the current decision as a
+  `card` with a `decision` marker: "2 of 5", the prompt, the options (the
+  recommended one first, each with its one-line effect), and short context.
+- **Answers.** While the queue is active, Hermes sends each owner message in
+  the room as `answer` with the decision id and the raw text. The plugin
+  parses it:
+  - `^\s*\d+(\s*,\s*\d+)*\s*$` gives option numbers. More than one
+    only for a multi-select question;
+  - other text is the owner's own words, when the question allows them
+    (`allowOther` is not false, an owner question, or a question without
+    options). A confirmation takes only `1` (accept) or `2` (reject);
+  - an answer that does not fit is refused as `bad_answer`. Hermes says
+    "Reply with an option number or your own words.", and the queue waits.
+- **Recording.** An answer is recorded as on the tap path: the card answer
+  (`answerQuestions` or `respondInteraction`) or, for an owner question, the
+  `Owner answer:` comment and the wake of the asker; the `Owner answer:`
+  comment that the Linear plugin forwards; `card_resolved` to Hermes. Then
+  the next decision goes.
+- **A split card** collects its answers in the queue state until its last
+  question, then answers the card once with all of them. Paperclip
+  v2026.1117.0 `answerQuestions` resolves the whole card in one call; it
+  has no partial answer. The comment then has one line for each question.
+- **Done.** When the queue is empty, the plugin sends `queue_state` with
+  `event: "done"`, and Hermes says "done: N decided". The room is chat
+  again.
+
+### Modes, `pause` and `decide`
+
+| Mode | Room | A new decision |
+| --- | --- | --- |
+| `idle` | Chat. The queue is empty, and the owner did not pause it. | Starts the queue: the first decision goes. |
+| `active` | Each owner message answers the current decision. | Waits its turn. |
+| `paused` | Chat. The owner sent `pause`. | Gets one notice, "N decisions waiting — send `decide`". The queue does not start. |
+
+- `pause` (Hermes sends `queue_pause`) moves the queue to `paused`. The
+  current decision stays first, with its collected answers.
+- `decide` (`queue_resume`) moves it to `active`, and sends the current
+  decision again, or the first one. With no decision, Hermes says that none
+  waits, and the queue is `idle`.
+- "A queue that was never paused" is a queue in `idle` mode: a `pause`
+  holds until the owner's next `decide`. After that, when the queue is empty,
+  it is `idle` again and starts by itself.
+- A keycap tap on the decision card still works, also while paused. A tap
+  on an older card (sent before the queue) answers that card on the tap
+  path, and the queue drops its decision.
+- A decision that is resolved elsewhere (in Paperclip, in Linear, or by a
+  tap) is dropped. When it is the current one, the next one goes.
+
+The queue is event driven: an issue or comment event, a finished run, or a
+message from Hermes changes it. There is no timer. The reconcile job sends
+again a current decision that did not reach Hermes.
+
+## The contract with Hermes (v1.3)
 
 Each message is an HTTPS POST with a JSON body. The headers are
 `X-Owner-Chat-Timestamp` (unix seconds), `X-Owner-Chat-Delivery` (a UUID),
@@ -74,6 +141,12 @@ Hermes to the plugin:
 
 - `{"type":"owner_message","lead","matrixEventId","text"}`
 - `{"type":"answer","issueId","interactionId"|null,"choice":{"index","label"}|null,"text"|null,"matrixEventId"}`
+- v1.3: `{"type":"answer","decisionId","issueId"|null,"interactionId"|null,"choice":{"index"}|null,"text"|null,"matrixEventId"}`,
+  the answer to the current decision of a queue. `text` is the owner's raw
+  text; the plugin parses it. `choice` is set for a tap. `issueId` and
+  `interactionId` are not used.
+- v1.3: `{"type":"queue_pause","lead","matrixEventId"}` (`pause`) and
+  `{"type":"queue_resume","lead","matrixEventId"}` (`decide`).
 
 The plugin to Hermes:
 
@@ -83,8 +156,24 @@ The plugin to Hermes:
   `kind` is `ask_user_questions`, `request_confirmation` (option 1 accepts,
   option 2 rejects), or `owner_question` (with `interactionId: null`).
 - `{"type":"card_resolved","issueId","interactionId"|null,"answer"}`
+- v1.3: a decision `card` has more fields: each option can have `effect`
+  (one line) and `recommended: true`, and the card has
+  `"decision":{"id","position","total","context"|null,"other"}`.
+  `position` and `total` are the "2 of 5"; `other` is true when the owner
+  can answer in own words. A card with a `decision` is the current decision:
+  Hermes takes the room's queue as active with that decision id.
+- v1.3: `{"type":"queue_state","lead","active","decisionId"|null,"event","waiting","decided"}`.
+  `event` is `started`, `resumed`, `paused`, `waiting` (new decisions while
+  paused), `done` (the queue is empty after answers, or after the decisions
+  were resolved elsewhere) or `empty` (a `decide` with nothing to decide).
+  `waiting` counts the decisions in the queue, the current one included;
+  `decided` counts the owner's answers in this run. Hermes keeps `active`
+  and `decisionId` for the room.
 
-### What the plugin answers (v1.1)
+Each queue message and each decision card has its own delivery id (a
+counter in the queue state), so `decide` can send the same decision again.
+
+### What the plugin answers (v1.1, and v1.3)
 
 v1 asked for 200 `{"ok":true}` and 401. The host, not the plugin, writes the
 HTTP answer of a webhook (`server/src/routes/plugins.ts` in Paperclip
@@ -108,7 +197,10 @@ Hermes), `not_for_owner` (the card or issue does not wait on the owner),
 `bad_choice` (no option with that index), `already_answered` (someone
 answered the card first; the owner's answer did not count, no answer
 comment is written, and a `card_resolved` with the real result follows),
-and `not_configured`. A refused message with a Matrix event id can be sent
+and `not_configured`. v1.3 adds `bad_answer` (the answer does not fit the
+decision; the queue waits), `not_current` (the decision id is not the
+current decision of a queue), and `no_queue` (`pause` or `decide` for a lead
+without a queue). A refused message with a Matrix event id can be sent
 again, corrected, under a new delivery id.
 
 Hermes must sign each retry again with a new timestamp, under the same
@@ -147,6 +239,11 @@ issue. A follow-up issue tracks this.
 5. Let the hermes namespace reach the Paperclip service in-cluster
    (NetworkPolicy), and point Hermes at
    `/api/plugins/ryanjdillon.paperclip-matrix/webhooks/owner-chat`.
+6. For the decision queue (v1.3): the Hermes intake must accept
+   `queue_state`, and Hermes must speak v1.3. Deploy Hermes before, or with,
+   the plugin release: an older intake refuses `queue_state` (400), and an
+   older Hermes sends no `decisionId`, so its typed answers go to the lead
+   as chat.
 
 ## Development
 
