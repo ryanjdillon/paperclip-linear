@@ -42,7 +42,11 @@ inbound secret signed the delivery.
 `ownerUserId` in its config. A card goes to the owner when it names the
 owner, or names no addressee. An answer refers to an option by index; the
 plugin takes the label from the card as Paperclip has it now, not from the
-message.
+message. The plugin answers only a card or an owner question that it sent to
+Hermes (its sent-state); others are refused as `not_found`. When the host
+says that its answer was not applied (someone answered first), the plugin
+writes no answer comment, refuses the message as `already_answered`, and
+sends `card_resolved` with the real result.
 
 **The loop guard uses the plugin's comment ids and actor id.** The host
 gives each comment that a plugin writes the actor type `plugin` and the
@@ -81,6 +85,9 @@ does not change `packages/shared`.
   unknown lead, and the like) throws `owner-chat refused: <reason>`, and
   Hermes does not retry it (contract v1.1, in the README). Hermes must sign
   each retry with a new timestamp.
+- The reconcile job lists no task issues. A card on a task issue, made in
+  a run that failed and followed by no agent comment, is missed until a
+  later event on that issue (a follow-up issue tracks it).
 - A card with more than one question goes to the owner to read, with no
   options; an answer from Matrix is only a comment.
 - An owner question is assigned to the owner, so the owner's comment wakes
