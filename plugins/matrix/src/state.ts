@@ -30,6 +30,9 @@ export const answerStepKey = (matrixEventId: string, step: "resolved" | "comment
 /** The times that owner answers from Matrix woke the agent of one issue, for the hourly limit. */
 export const answerWakesKey = (issueId: string) => instanceKey(`matrix-answer-wakes:${issueId}`);
 
+/** The decision queue of one lead's room (DIL-1158); see `queue.ts`. */
+export const queueKey = (companyId: string, lead: string) => instanceKey(`matrix-queue:${companyId}:${lead}`);
+
 /** The delivery-id prefix of inbound messages (dedupe). */
 export const INBOUND_DELIVERY_PREFIX = "matrix-delivery";
 
@@ -43,7 +46,9 @@ export type OutboundSubject =
   | `card:${string}`
   | `card-resolved:${string}`
   | `owner-question:${string}`
-  | `owner-question-resolved:${string}`;
+  | `owner-question-resolved:${string}`
+  | `decision:${string}`
+  | `queue-state:${string}`;
 
 export const sentKey = (subject: OutboundSubject) => outboundKey("hermes", subject);
 

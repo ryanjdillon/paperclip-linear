@@ -25,9 +25,18 @@ export interface MatrixConfig {
   inboundSecret: SecretRef;
   /** The secret that signs messages from the plugin to Hermes. */
   outboundSecret: SecretRef;
+  /**
+   * The leads whose room has a decision queue (DIL-1158). Their cards and
+   * owner questions go to the owner one at a time; other leads get each card
+   * at once, as before.
+   */
+  queueLeads: string[];
 }
 
 export const DEFAULT_HERMES_URL = "https://hermes.dillonteknisk.no/webhooks/paperclip";
+
+/** The leads with a decision queue when the config names none. */
+export const DEFAULT_QUEUE_LEADS = ["cos"];
 
 /**
  * A Paperclip secret id. The server validates a secret-ref field against the
@@ -58,6 +67,13 @@ export const configSchema = {
       },
     },
     hermesUrl: { type: "string", title: "Hermes webhook URL", format: "uri", default: DEFAULT_HERMES_URL },
+    queueLeads: {
+      type: "array",
+      title: "Leads with a decision queue",
+      description: "The owner gets these leads' decisions one at a time. Default: cos. An empty list turns the queue off.",
+      items: { type: "string" },
+      default: DEFAULT_QUEUE_LEADS,
+    },
     inboundSecret: {
       type: "string",
       title: "Signing secret, Hermes to plugin",
@@ -109,6 +125,15 @@ export function parseConfig(raw: Record<string, unknown>): { config: MatrixConfi
     }
     if (Object.keys(leads).length === 0 && problems.length === 0) problems.push("leads needs at least one lead");
   }
+  const rawQueue = raw.queueLeads === undefined ? DEFAULT_QUEUE_LEADS : raw.queueLeads;
+  let queueLeads: string[] = [];
+  if (!Array.isArray(rawQueue) || !rawQueue.every((name) => typeof name === "string")) {
+    problems.push("queueLeads must be a list of lead names");
+  } else {
+    // A default lead that the config does not have is left out; a named one must exist.
+    queueLeads = [...new Set(rawQueue as string[])].filter((name) => raw.queueLeads !== undefined || name in leads).sort();
+    for (const name of queueLeads) if (!(name in leads)) problems.push(`queueLeads names ${name}, which is not a lead`);
+  }
   if (problems.length > 0) return { problems };
   return {
     config: {
@@ -117,6 +142,7 @@ export function parseConfig(raw: Record<string, unknown>): { config: MatrixConfi
       hermesUrl: hermesUrl as string,
       inboundSecret: raw.inboundSecret as SecretRef,
       outboundSecret: raw.outboundSecret as SecretRef,
+      queueLeads,
     },
   };
 }

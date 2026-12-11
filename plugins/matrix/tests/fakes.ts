@@ -28,6 +28,8 @@ export const rawConfig = {
   },
   inboundSecret: { type: "secret_ref", secretId: "11111111-1111-1111-1111-111111111111" },
   outboundSecret: { type: "secret_ref", secretId: "22222222-2222-2222-2222-222222222222" },
+  // The tap tests run without the decision queue; queue.spec.ts turns it on.
+  queueLeads: [] as string[],
 };
 
 export const config: MatrixConfig = {

@@ -4,6 +4,7 @@ import { recordOnce, stableUuid } from "@ryanjdillon/paperclip-shared";
 import { interactionView, isOpen, isOwnerQuestion, ownerQuestionView, resolvedAnswer, type CardView } from "./cards.js";
 import { leadForAgent, leadForChatIssue, type MatrixConfig } from "./config.js";
 import type { HermesClient, OutboundMessage } from "./hermes.js";
+import { dropDecisions, enqueue, hasQueue, interactionItems, ownerQuestionItem, readQueue } from "./queue.js";
 import { openCardsKey, ownCommentKey, SELF_ACTOR_KEY, sentKey, type OpenCard, type OutboundSubject } from "./state.js";
 
 /**
@@ -50,7 +51,7 @@ export async function sendOnce(deps: RelayDeps, subject: OutboundSubject, messag
   return sent.result;
 }
 
-async function addOpenCard(ctx: PluginContext, companyId: string, card: OpenCard): Promise<void> {
+export async function addOpenCard(ctx: PluginContext, companyId: string, card: OpenCard): Promise<void> {
   const key = openCardsKey(companyId);
   const cards = ((await ctx.state.get(key)) as OpenCard[] | null) ?? [];
   if (cards.some((c) => c.issueId === card.issueId && c.interactionId === card.interactionId)) return;
@@ -167,6 +168,19 @@ export interface CardReport {
   sent: number;
   resolved: number;
   failed: number;
+  /** Cards whose decisions went to a decision queue. */
+  queued: number;
+}
+
+/** The issues and cards that have decisions in a queue now. */
+async function queuedSubjects(deps: RelayDeps): Promise<Set<string>> {
+  const subjects = new Set<string>();
+  for (const lead of deps.config.queueLeads) {
+    const state = await readQueue(deps, lead);
+    for (const item of state.items) subjects.add(item.interactionId ?? `issue:${item.issueId}`);
+    for (const interactionId of Object.keys(state.partials)) subjects.add(interactionId);
+  }
+  return subjects;
 }
 
 /**
@@ -177,9 +191,10 @@ export interface CardReport {
  */
 export async function syncCards(deps: RelayDeps, issueId: string): Promise<CardReport> {
   const { ctx, companyId, config } = deps;
-  const report: CardReport = { sent: 0, resolved: 0, failed: 0 };
+  const report: CardReport = { sent: 0, resolved: 0, failed: 0, queued: 0 };
   const interactions = await ctx.issues.listInteractions(issueId, companyId);
   let issue: Issue | null | undefined;
+  let queued: Set<string> | undefined;
   for (const interaction of interactions) {
     const view = interactionView(interaction, config.ownerUserId);
     if (!view) continue;
@@ -190,10 +205,22 @@ export async function syncCards(deps: RelayDeps, issueId: string): Promise<CardR
         lead = leadForAgent(config, issue?.assigneeAgentId);
       }
       if (!lead) continue;
+      if (hasQueue(deps, lead)) {
+        // The lead's room has a decision queue: the card waits its turn.
+        await enqueue(deps, lead, interactionItems(interaction));
+        report.queued++;
+        continue;
+      }
       const outcome = await sendCard(deps, lead, issueId, interaction.id, view);
       if (outcome === "sent") report.sent++;
       if (outcome === "failed" || outcome === "rejected") report.failed++;
-    } else if ((await ctx.state.get(sentKey(`card:${interaction.id}`))) !== null) {
+      continue;
+    }
+    if (deps.config.queueLeads.length > 0) {
+      queued ??= await queuedSubjects(deps);
+      if (queued.has(interaction.id)) await dropDecisions(deps, issueId, interaction.id);
+    }
+    if ((await ctx.state.get(sentKey(`card:${interaction.id}`))) !== null) {
       const outcome = await sendCardResolved(deps, interaction);
       if (outcome === "sent") report.resolved++;
       if (outcome === "failed" || outcome === "rejected") report.failed++;
@@ -244,7 +271,7 @@ export async function sendOwnerQuestionResolved(deps: RelayDeps, issueId: string
   return outcome;
 }
 
-export type OwnerQuestionOutcome = "not_owner_question" | "no_lead" | "not_sent" | SendOutcome;
+export type OwnerQuestionOutcome = "not_owner_question" | "no_lead" | "not_sent" | "queued" | SendOutcome;
 
 /**
  * Send an open owner question as a card, once; and tell Hermes once when a
@@ -257,8 +284,13 @@ export async function syncOwnerQuestion(deps: RelayDeps, issue: Issue): Promise<
   if (ownerQuestion && isOpen(issue)) {
     const lead = leadForAgent(config, issue.createdByAgentId);
     if (!lead) return "no_lead";
+    if (hasQueue(deps, lead)) {
+      await enqueue(deps, lead, [ownerQuestionItem(issue)]);
+      return "queued";
+    }
     return sendCard(deps, lead, issue.id, null, ownerQuestionView(issue));
   }
+  if (config.queueLeads.length > 0 && (await queuedSubjects(deps)).has(`issue:${issue.id}`)) await dropDecisions(deps, issue.id, null);
   if ((await ctx.state.get(sentKey(`owner-question:${issue.id}`))) === null) return ownerQuestion ? "not_sent" : "not_owner_question";
   return sendOwnerQuestionResolved(deps, issue.id, isOpen(issue) ? "no longer with the owner" : issue.status);
 }

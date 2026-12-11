@@ -133,7 +133,7 @@ describe("cards", () => {
     const hermes = fakeHermes();
     const deps = relayDeps(harness, hermes.fetch);
     expect(await handleRunFinished(deps, { ...commentEvent("issue-task", "x", "agent"), eventType: "agent.run.finished", payload: { issueId: "issue-task" } }))
-      .toEqual({ sent: 0, resolved: 0, failed: 0 });
+      .toEqual({ sent: 0, resolved: 0, failed: 0, queued: 0 });
     expect(hermes.requests).toEqual([]);
   });
 
