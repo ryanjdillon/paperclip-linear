@@ -274,7 +274,14 @@ function holdsThisAnswer(interaction: IssueThreadInteraction, message: AnswerMes
     return interaction.status === "answered" && interaction.result?.summaryMarkdown === answerComment(label, message.text);
   }
   if (interaction.kind === "request_confirmation" && message.choice) {
-    return interaction.status === (message.choice.index === 1 ? "accepted" : "rejected");
+    // The card must store the whole answer: the outcome, and for a reject
+    // the reason. An accept stores no text, so an accept with text cannot be
+    // matched. A card without a stored result is matched only by the step
+    // record, so a later tap cannot add a reason that the card never took.
+    const result = interaction.result;
+    if (!result) return false;
+    if (message.choice.index === 1) return interaction.status === "accepted" && result.outcome === "accepted" && !message.text;
+    return interaction.status === "rejected" && result.outcome === "rejected" && (result.reason?.trim() || null) === (message.text?.trim() || null);
   }
   return false;
 }

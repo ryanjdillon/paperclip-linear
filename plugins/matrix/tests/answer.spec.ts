@@ -187,6 +187,31 @@ describe("answers from Matrix", () => {
     expect(await comments()).toHaveLength(1);
   });
 
+  it("does not add a reason that a rejected card never took", async () => {
+    const rejected = confirmCard("conf-1", taskId, {
+      status: "rejected",
+      resolvedByUserId: ownerUserId,
+      result: { version: 1, outcome: "rejected", reason: "R1" },
+    });
+    const { harness, env, comments } = await setup({ issueInteractions: [rejected] });
+    // The lost step of the event that rejected with R1 is finished once.
+    expect(await handleOwnerChatWebhook(harness.ctx, answer({ interactionId: "conf-1", choice: { index: 2 }, text: "R1" }), env, now)).toBe("answered");
+    expect((await comments()).map((c) => c.body)).toEqual(["Owner answer: Hold\n\nR1"]);
+    // A later reject with another reason is not this card's answer.
+    expect(await handleOwnerChatWebhook(harness.ctx, answer({ interactionId: "conf-1", choice: { index: 2 }, text: "R2" }, "d-2"), env, now)).toBe("already_resolved");
+    expect(await comments()).toHaveLength(1);
+  });
+
+  it("does not repeat the comment of an accepted card, nor match a card without a stored result", async () => {
+    const accepted = confirmCard("conf-1", taskId, { status: "accepted", resolvedByUserId: ownerUserId, result: { version: 1, outcome: "accepted" } });
+    const bare = confirmCard("conf-2", taskId, { status: "rejected", resolvedByUserId: ownerUserId, result: null });
+    const { harness, env, comments } = await setup({ issueInteractions: [accepted, bare] });
+    expect(await handleOwnerChatWebhook(harness.ctx, answer({ interactionId: "conf-1", choice: { index: 1 } }), env, now)).toBe("answered");
+    expect(await handleOwnerChatWebhook(harness.ctx, answer({ interactionId: "conf-1", choice: { index: 1 } }, "d-2"), env, now)).toBe("already_resolved");
+    expect(await handleOwnerChatWebhook(harness.ctx, answer({ interactionId: "conf-2", choice: { index: 2 }, text: "R2" }, "d-3"), env, now)).toBe("already_resolved");
+    expect((await comments()).map((c) => c.body)).toEqual(["Owner answer: Send"]);
+  });
+
   it("refuses an option index the card does not have, and writes nothing", async () => {
     const { harness, env, comments, card } = await setup({ issueInteractions: [askCard("card-1", taskId)] });
     expect(await handleOwnerChatWebhook(harness.ctx, answer({ interactionId: "card-1", choice: { index: 3 } }), env, now)).toBe("bad_choice");
