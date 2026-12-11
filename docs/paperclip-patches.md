@@ -35,9 +35,13 @@ The final stage runs `scripts/apply-paperclip-patches.sh`, then
    expected (see below).
 
 pnpm stops `pnpm install` when the SDK patch does not apply to the pinned
-SDK version. `just check` (the `pins` recipe) stops when the SDK pins, the
-SDK patch, or the image patch headers do not match the image tag and digest
-in the `Dockerfile`.
+SDK version. `just check` (the `pins` recipe, `scripts/check-pins.sh`) stops when the
+`Dockerfile` base image has no `@sha256:<64 hex>` digest, or when one of
+these does not match its tag and digest: the SDK and shared pins of each
+plugin, the SDK patch in `pnpm-workspace.yaml` and in the `Dockerfile`
+`COPY`, and the `Target:` tag and digest of each image patch.
+`scripts/check-pins-selftest.sh` breaks a copy of these files in each of
+those ways and checks that the check fails.
 
 ## What is tested where
 

@@ -70,6 +70,7 @@ assert.notEqual(hostStart, -1, "server.mjs has no buildHostServices");
 const methodStart = server.indexOf("async answerQuestions(params) {", hostStart);
 assert.notEqual(methodStart, -1, "buildHostServices has no answerQuestions");
 const methodEnd = server.indexOf("\n      },\n", methodStart);
+assert.notEqual(methodEnd, -1, "cannot find the end of answerQuestions in server.mjs: the bundle layout changed, rebase the patch");
 const methodSource = server.slice(methodStart, methodEnd) + "\n}";
 
 const closure = [
