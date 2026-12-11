@@ -1,4 +1,5 @@
 import type { PluginContext } from "@paperclipai/plugin-sdk";
+import { contentHash } from "@ryanjdillon/paperclip-shared";
 import type { LinearConfig } from "./config.js";
 import type { LinearApi } from "./linear/api.js";
 import { route } from "./routing.js";
@@ -89,7 +90,7 @@ export async function handleAgentSessionEvent(deps: IntakeDeps, payload: AgentSe
     await deps.ctx.issues.createComment(link.paperclipIssueId!, `From Linear:\n\n${body}`, deps.companyId);
     await deps.ctx.issues.requestWakeup(link.paperclipIssueId!, deps.companyId, {
       reason: "Follow-up in Linear",
-      idempotencyKey: `linear-prompt:${sessionId}:${body.length}:${hash(body)}`,
+      idempotencyKey: `linear-prompt:${sessionId}:${body.length}:${contentHash(body)}`,
     });
     return "prompt_forwarded";
   }
@@ -195,10 +196,4 @@ export async function wakeLead(
   });
   if (queued) await ctx.state.set(sessionKey(sessionId), { ...link, wokenAt: new Date(now).toISOString() } satisfies SessionLink);
   return queued;
-}
-
-function hash(text: string): string {
-  let h = 2166136261;
-  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
-  return (h >>> 0).toString(16);
 }

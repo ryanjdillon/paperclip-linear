@@ -1,5 +1,5 @@
 {
-  description = "paperclip-linear - Paperclip plugin that makes Linear the source of truth";
+  description = "paperclip-linear - the owner's Paperclip plugins and the code they share";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

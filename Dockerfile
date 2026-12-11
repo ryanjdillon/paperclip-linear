@@ -1,18 +1,23 @@
-# Paperclip with this plugin baked in at /opt/paperclip-plugins/paperclip-linear,
-# and the SSH sandbox provider at /opt/paperclip-plugins/sandbox-ssh.
-# Pinned to the Paperclip release the plugin is tested against; upgrade the
-# base image, the SDK pin in package.json, and PAPERCLIP_VERSION together.
+# Paperclip with the Linear plugin (plugins/linear) baked in at
+# /opt/paperclip-plugins/paperclip-linear, and the SSH sandbox provider at
+# /opt/paperclip-plugins/sandbox-ssh. Pinned to the Paperclip release the
+# plugin is tested against; upgrade the base image, the SDK pins in
+# plugins/linear/package.json, and the version in the LABEL together.
 
 # The build stage runs on the build machine's own architecture: its output is
 # plain JavaScript, so the final multi-arch image needs no emulation.
 FROM --platform=$BUILDPLATFORM node:24-bookworm-slim@sha256:0998f9a7af5bba96fb32e2aeafde650a625012cb194a57e7f3939bf3e592721f AS build
 WORKDIR /src
 RUN corepack enable
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-RUN corepack prepare --activate && pnpm install --frozen-lockfile
-COPY esbuild.config.mjs tsconfig.json ./
-COPY src ./src
-RUN pnpm build
+# The workspace manifests first, so the install layer is cached until a
+# dependency changes. Only the Linear plugin and the packages it uses install.
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY packages/shared/package.json ./packages/shared/
+COPY plugins/linear/package.json ./plugins/linear/
+RUN corepack prepare --activate && pnpm install --frozen-lockfile --filter @ryanjdillon/paperclip-linear...
+COPY packages/shared ./packages/shared
+COPY plugins/linear ./plugins/linear
+RUN pnpm --filter @ryanjdillon/paperclip-linear build
 
 FROM ghcr.io/paperclipai/paperclip:2026.1117.0@sha256:bdf38d10544dc6c831e16dc027f23ad586353ef3be1a1b2c6979e63b956aceb1
 LABEL org.opencontainers.image.source="https://github.com/ryanjdillon/paperclip-linear" \
@@ -20,8 +25,8 @@ LABEL org.opencontainers.image.source="https://github.com/ryanjdillon/paperclip-
       org.opencontainers.image.licenses="MIT"
 # The worker bundle is self-contained, so the plugin needs only its manifest
 # package and dist/. Root-owned and read-only to the runtime user.
-COPY package.json /opt/paperclip-plugins/paperclip-linear/package.json
-COPY --from=build /src/dist /opt/paperclip-plugins/paperclip-linear/dist
+COPY plugins/linear/package.json /opt/paperclip-plugins/paperclip-linear/package.json
+COPY --from=build /src/plugins/linear/dist /opt/paperclip-plugins/paperclip-linear/dist
 # The SSH sandbox provider (github.com/ryanjdillon/paperclip-image, sandbox-ssh/):
 # the environment driver that runs sandbox agents, such as gemini_local over
 # ACP, on an SSH server. Its image holds only /package.json and /dist.

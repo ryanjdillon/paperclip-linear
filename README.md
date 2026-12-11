@@ -1,21 +1,14 @@
 # paperclip-linear
 
-A [Paperclip](https://paperclip.ing) plugin that makes [Linear](https://linear.app)
-the source of truth for work that Paperclip's agents do.
+The owner's [Paperclip](https://paperclip.ing) plugins, the code they share,
+and the Paperclip image that runs them. The docs start at
+[docs/index.md](docs/index.md).
 
-- **Intake.** Delegate a Linear issue to the plugin's Linear agent. The plugin
-  creates the linked Paperclip task, routes it to the right agent, and wakes it.
-- **Status back.** Paperclip progress, questions, failures, results, and pull
-  request links appear on the Linear issue as agent activity.
-- **Agents in Linear.** Agents can create and update Linear issues as the
-  plugin's Linear app, through Paperclip's built-in Linear connection.
-
-Linear owns what work exists and its priority; Paperclip owns how it gets
-done. Nothing created only in Paperclip is pushed into Linear.
-
-## Status
-
-Scaffold. The design is in [docs/index.md](docs/index.md).
+| Folder | What it is |
+| --- | --- |
+| [plugins/linear](plugins/linear/README.md) | Makes [Linear](https://linear.app) the source of truth for work that Paperclip's agents do. |
+| [plugins/matrix](plugins/matrix/README.md) | A placeholder for a Matrix plugin (DIL-1150). |
+| [packages/shared](packages/shared/README.md) | Code that more than one plugin uses: webhook checks, plugin state, idempotency keys. |
 
 ## Development
 
@@ -24,24 +17,24 @@ Requires Node 24.11+ and pnpm (`nix develop` provides both, plus `just`).
 ```bash
 pnpm install --frozen-lockfile
 just check      # docs, typecheck, tests, dependency audit (CI runs this)
-pnpm dev        # rebuild dist/ on change
+just build      # build every plugin into its dist/
 ```
 
+## Image
+
 Tagged releases (`v*`) publish `ghcr.io/ryanjdillon/paperclip-linear`: the
-official Paperclip image with the plugin baked in, and also the SSH sandbox
-provider from `ryanjdillon/paperclip-image` (see
-[setup](docs/user/setup.md)). Pull requests that touch the image only build it.
+official Paperclip image with the Linear plugin baked in at
+`/opt/paperclip-plugins/paperclip-linear`, and also the SSH sandbox provider
+from `ryanjdillon/paperclip-image` (see
+[setup](plugins/linear/docs/user/setup.md)). Pull requests that touch the
+image only build it.
 
-To try it locally, run the published Paperclip release the SDK is pinned to
-(`npx paperclipai@2026.1117.0 run`) and install this folder from its absolute
-path: `npx paperclipai@2026.1117.0 plugin install /path/to/paperclip-linear`.
-Local installs run trusted code from this folder. A Paperclip source checkout
-installed with a newer pnpm skips the release's dependency patches, so do not
-run the server from one.
+## Releases
 
-`@paperclipai/plugin-sdk` and `@paperclipai/shared` are pinned to the exact
-Paperclip release the plugin is tested against; upgrade them together with the
-Paperclip instance.
+The repo has one version, in `package.json` of the root, of each package and
+plugin, and in each plugin's manifest (`plugins/linear/src/manifest.ts`). To
+release, set the new version in all of them in one commit, then tag it
+`v<version>`.
 
 ## License
 

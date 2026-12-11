@@ -1,9 +1,14 @@
 # paperclip-linear
 
-A Paperclip plugin that makes Linear the source of truth for work Paperclip's
-agents do: intake from Linear agent sessions, status back as agent activity,
-and Linear tools for agents. Scaffolded with Paperclip's `plugin init`
-(connector template); the feature code is still to come.
+A pnpm workspace with the owner's Paperclip plugins, the code they share, and
+the Paperclip image that runs them (ADR 0001 in `docs/adr/`).
+
+- `plugins/linear`: makes Linear the source of truth for work Paperclip's
+  agents do: intake from Linear agent sessions, status back as agent
+  activity, and Linear tools for agents.
+- `plugins/matrix`: a placeholder; DIL-1150 builds it.
+- `packages/shared`: code that more than one plugin can use. Code that knows
+  one remote system stays in its plugin.
 
 ## Linear
 
@@ -13,9 +18,11 @@ and Linear tools for agents. Scaffolded with Paperclip's `plugin init`
 
 ## Tech stack
 
-- TypeScript Paperclip plugin built with esbuild, tested with vitest; pnpm
-  (version in `package.json` `packageManager`)
-- `@paperclipai/plugin-sdk` and `@paperclipai/shared` pinned to the exact
+- TypeScript Paperclip plugins built with esbuild, tested with vitest; pnpm
+  workspace (version in the root `package.json` `packageManager`)
+- `packages/shared` is TypeScript source; each plugin bundles it, so it
+  stays a dev dependency and is never installed in the image
+- `@paperclipai/plugin-sdk` and `@paperclipai/shared` in each plugin pinned to the exact
   Paperclip release under test; upgrade both with the Paperclip instance
 - Dependency install scripts are off (`pnpm-workspace.yaml` `allowBuilds`)
 - Linear GraphQL API and webhooks, as an OAuth app installed with `actor=app`
@@ -26,15 +33,22 @@ and Linear tools for agents. Scaffolded with Paperclip's `plugin init`
 nix develop                      # node 24, pnpm, just, prek, python3
 pnpm install --frozen-lockfile
 just check                       # docs, typecheck, tests, pnpm audit (CI runs this)
-pnpm dev                         # watch build into dist/
+just build                       # build every plugin into its dist/
+pnpm --filter @ryanjdillon/paperclip-linear dev   # watch build into dist/
 ```
 
 ## Architecture
 
-See `docs/developer/design.md` and the decision records in
-`docs/developer/adr/`.
+Repo-wide decisions are in `docs/adr/`. Each plugin has its own docs; for
+the Linear plugin see `plugins/linear/docs/developer/design.md` and the
+decision records in `plugins/linear/docs/developer/adr/`.
 
-## Invariants
+These stay stable, because the cluster config depends on them: the repo
+name, the image `ghcr.io/ryanjdillon/paperclip-linear`, the install path
+`/opt/paperclip-plugins/paperclip-linear` (with `dist/rotate.js`), the plugin
+key `ryanjdillon.paperclip-linear`, and the plugin config shape.
+
+## Invariants (Linear plugin)
 
 - Linear owns which work exists and its fields; the plugin never creates a
   Linear issue from Paperclip-only work. The exceptions are the mirror
@@ -52,8 +66,10 @@ See `docs/developer/design.md` and the decision records in
 
 | When you change | Also update |
 | --- | --- |
-| A design decision | add or supersede an ADR in `docs/developer/adr/`, same commit |
-| Routing or what appears in Linear | `docs/user/index.md` |
+| A design decision about the repo | add or supersede an ADR in `docs/adr/`, same commit |
+| A design decision about one plugin | add or supersede an ADR in `plugins/<name>/docs/developer/adr/`, same commit |
+| Routing or what appears in Linear | `plugins/linear/docs/user/index.md` |
+| The version | the root, every package and plugin `package.json`, and each plugin manifest, in one commit |
 | Any doc added, moved, or removed | the `index.md` of its directory |
 
 # SYSTEM.md
