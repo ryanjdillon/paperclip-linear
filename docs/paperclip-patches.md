@@ -31,14 +31,43 @@ The final stage runs `scripts/apply-paperclip-patches.sh`, then
    for example after a base image bump;
 2. `git apply --check` finds that a patch does not apply (no fuzz);
 3. a patched file is not valid JavaScript (`node --check`);
-4. the verify script finds no `issues.answerQuestions` host handler, finds
-   that it is not gated on `issue.interactions.respond`, or finds that the
-   host service does not run the expected checks.
+4. the verify script finds that the patched code does not behave as
+   expected (see below).
 
 pnpm stops `pnpm install` when the SDK patch does not apply to the pinned
-SDK version. The plugin test `plugins/linear/tests/answer-questions.spec.ts`
-checks the JSON-RPC request that `ctx.issues.answerQuestions` sends, so
-the worker side and the host side use the same method and params.
+SDK version. `just check` (the `pins` recipe) stops when the SDK pins, the
+SDK patch, or the image patch headers do not match the image tag and digest
+in the `Dockerfile`.
+
+## What is tested where
+
+| Where | What it tests | Runs in |
+| --- | --- | --- |
+| `plugins/linear/tests/answer-questions.spec.ts` | Worker side only: the JSON-RPC request that `ctx.issues.answerQuestions` sends (method and params), and the SDK test harness (capability, member, kind, replay). The harness does not model the addressee policy. | `just check`, CI |
+| `scripts/verify-paperclip-patches.mjs` | Host side, in the patched image: the RPC handler is gated on `issue.interactions.respond` and passes its params on; the host service method, run with stubs for its database and services, runs its checks in order, refuses bad calls before the service, replays a resolved card as `applied: false`, and calls the service with the expected arguments. | The image build, CI |
+| `patches/upstream/` tests | Host side against a real database: answer, delivery queued, member and viewer refusal, wrong kind and invalid answers, replay; and the RPC gate. | By hand only (below) |
+
+Nothing in CI tests the worker and the host together, or the addressee
+policy and the agent wake. Check those live after a deploy.
+
+### Run the upstream tests by hand
+
+The source patch was tested at `v2026.1117.0` this way. It needs network
+access and about 1 GB of disk; Paperclip uses pnpm 9.
+
+```bash
+git -C <paperclip-clone> archive v<version> | tar -x -C ./pc && cd pc
+git init -q && git add -A && git commit -qm base
+git apply <this-repo>/patches/upstream/*.patch
+npx pnpm@9.15.4 install --frozen-lockfile --ignore-scripts \
+  --filter @paperclipai/server... --filter @paperclipai/plugin-sdk...
+npx pnpm@9.15.4 --filter "@paperclipai/server^..." run build   # some packages fail to build; the tests still run
+(cd packages/plugins/sdk && npx vitest run tests/host-client-factory.test.ts)
+(cd server && npx vitest run src/__tests__/plugin-orchestration-apis.test.ts -t "answerQuestions|respondInteraction")
+```
+
+The server tests start an embedded Postgres. If the host cannot run it,
+vitest skips them; check that the output says the tests passed, not skipped.
 
 ## How to rebase the patches on a Paperclip bump
 
