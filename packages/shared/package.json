@@ -1,6 +1,6 @@
 {
   "name": "@ryanjdillon/paperclip-shared",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "type": "module",
   "private": true,
   "description": "Code that more than one Paperclip plugin uses: webhook checks, plugin state, idempotency",
