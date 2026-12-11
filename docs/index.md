@@ -10,5 +10,5 @@ plugin and package keeps its own docs.
   plugin's decision records.
 - [Shared package](../packages/shared/README.md): the code that more than one
   plugin uses.
-- [Matrix plugin](../plugins/matrix/README.md): a placeholder, built in
-  DIL-1150.
+- [Matrix plugin](../plugins/matrix/docs/index.md): the owner's chat with
+  Paperclip's leads in Matrix, through Hermes.

@@ -6,7 +6,8 @@ the Paperclip image that runs them (ADR 0001 in `docs/adr/`).
 - `plugins/linear`: makes Linear the source of truth for work Paperclip's
   agents do: intake from Linear agent sessions, status back as agent
   activity, and Linear tools for agents.
-- `plugins/matrix`: a placeholder; DIL-1150 builds it.
+- `plugins/matrix`: relays between Paperclip's leads and the owner's
+  Matrix rooms, through Hermes (DIL-1150).
 - `packages/shared`: code that more than one plugin can use. Code that knows
   one remote system stays in its plugin.
 
@@ -44,9 +45,11 @@ the Linear plugin see `plugins/linear/docs/developer/design.md` and the
 decision records in `plugins/linear/docs/developer/adr/`.
 
 These stay stable, because the cluster config depends on them: the repo
-name, the image `ghcr.io/ryanjdillon/paperclip-linear`, the install path
-`/opt/paperclip-plugins/paperclip-linear` (with `dist/rotate.js`), the plugin
-key `ryanjdillon.paperclip-linear`, and the plugin config shape.
+name, the image `ghcr.io/ryanjdillon/paperclip-linear`, the install paths
+`/opt/paperclip-plugins/paperclip-linear` (with `dist/rotate.js`) and
+`/opt/paperclip-plugins/paperclip-matrix`, the plugin keys
+`ryanjdillon.paperclip-linear` and `ryanjdillon.paperclip-matrix`, the
+`owner-chat` webhook endpoint, and the plugin config shapes.
 
 ## Invariants (Linear plugin)
 
