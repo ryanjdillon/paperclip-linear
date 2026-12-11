@@ -2,7 +2,8 @@ import type { Issue, PluginContext } from "@paperclipai/plugin-sdk";
 import type { LinearConfig } from "./config.js";
 import { ORIGIN_KIND, sessionKey, taskKey, type SessionLink } from "./intake.js";
 import type { LinearApi } from "./linear/api.js";
-import { ownerItemFor, type OwnerMirror } from "./owner-queue.js";
+import { mirroredIssueFor, ruleFor, type MirrorRule } from "./mirror.js";
+import type { MirrorRecord } from "./mirror-state.js";
 
 /** The Comment actions the import acts on; the webhook ignores updates and removals. */
 export const HANDLED_COMMENT_ACTIONS: readonly string[] = ["create"];
@@ -55,9 +56,10 @@ const inImport = new Set<string>();
 
 /**
  * Import a person's comment on a linked Linear issue as a comment on the
- * linked Paperclip task, and wake the task's agent (DIL-990, ADR 0008). An
- * owner item's Linear issue (ADR 0009) is linked too: the comment goes to its
- * Paperclip issue and wakes the agent that created that issue.
+ * linked Paperclip task, and wake the task's agent (DIL-990, ADR 0008). A
+ * mirrored issue (ADR 0009, ADR 0010) is linked too: the comment goes to its
+ * Paperclip issue, and the mirror's rule says whose comment wakes the agent
+ * that created that issue.
  *
  * The import skips these comments:
  * - on an issue with no routed Paperclip task and no owner item;
@@ -85,7 +87,7 @@ export async function handleCommentEvent(
 
   // Find the link before a call to Linear: most comments are on issues that
   // are not linked.
-  const linked = (await linkedTask(ctx, companyId, issueId)) ?? (await ownerItemFor(ctx, companyId, issueId));
+  const linked = (await linkedTask(ctx, companyId, issueId)) ?? (await mirroredIssueFor(ctx, companyId, issueId));
   if (!linked) return "unlinked";
   const { task } = linked;
   // Claim the comment before the next await, as intake claims a session, so
@@ -96,12 +98,15 @@ export async function handleCommentEvent(
     if ((await ctx.state.get(commentKey(commentId))) !== null) return "duplicate_comment";
     const comment = await linear.comment(commentId);
     if (comment.byApp) return "by_app";
-    // On an owner item, the owner's comment counts even when Linear credits a
-    // bot: the owner can answer through a tool (Hermes) with a personal API
-    // key, and it is not known whether Linear sets `botActor` then. The
-    // plugin's own comments are by the app user and stop at `byApp` above.
-    const byOwner = !("link" in linked) && isOwner(comment.author, config);
-    if (!comment.author || comment.author.app || (comment.bot && !byOwner)) return "not_human";
+    // On a mirrored issue, a waking author's comment counts even when Linear
+    // credits a bot: the owner can answer through a tool (Hermes) with a
+    // personal API key, and it is not known whether Linear sets `botActor`
+    // then. The plugin's own comments are by the app user and stop at
+    // `byApp` above. A mirror whose rule the config no longer turns on gets
+    // comments and no wakes.
+    const rule = "link" in linked ? null : ruleFor(linked.mirror, config);
+    const byWaker = rule !== null && rule.wakes(comment.author);
+    if (!comment.author || comment.author.app || (comment.bot && !byWaker)) return "not_human";
     if (comment.inAppSessionThread) return "session_thread";
     if (config.mode === "observe") {
       ctx.logger.info("Observe mode: would import a Linear comment", { commentId, taskId: task.id });
@@ -113,7 +118,7 @@ export async function handleCommentEvent(
     const record = { taskId: task.id, at: new Date(now).toISOString() };
     await ctx.state.set(commentKey(commentId), record);
     const author = comment.author;
-    const role = "link" in linked ? delegatedRole(author, linked.link) : ownerRole(author, config);
+    const role = "link" in linked ? delegatedRole(author, linked.link) : mirrorRole(author, rule);
     const body = `${author.name} (${role}; linear:${author.id}) commented in Linear (${comment.url}):\n\n${comment.body}`;
     let created;
     try {
@@ -130,10 +135,10 @@ export async function handleCommentEvent(
     await ctx.state.set(commentKey(commentId), { ...record, paperclipCommentId: created.id });
     let woken: boolean;
     if ("link" in linked) woken = await wakeForComment(ctx, companyId, task, commentId, now);
-    else if (byOwner) woken = await wakeOwnerItemAgent(ctx, companyId, task, linked.mirror, commentId, now);
+    else if (byWaker) woken = await wakeOwnerItemAgent(ctx, companyId, task, linked.mirror, commentId, now);
     else {
-      // Only the owner's answer wakes the agent; others' comments are added.
-      ctx.logger.info("Added a comment by someone other than the owner to an owner item without a wake", { commentId, taskId: task.id });
+      // Only the rule's waking authors wake the agent; others' comments are added.
+      ctx.logger.info("Added a comment to a mirrored issue without a wake", { commentId, taskId: task.id, rule: linked.mirror.rule ?? "owner" });
       woken = false;
     }
     return woken ? "imported" : "imported_no_wake";
@@ -148,16 +153,10 @@ function delegatedRole(author: { id: string; guest: boolean }, link: SessionLink
   return author.guest ? "workspace guest, not the delegator" : "workspace member, not the delegator";
 }
 
-/** The author is the configured owner, by Linear user id. */
-function isOwner(author: { id: string } | null, config: LinearConfig): boolean {
-  const owner = config.ownerQueue?.assigneeLinearUserId;
-  return Boolean(owner && author?.id === owner);
-}
-
-/** The author's role on an owner item: the owner, or someone else. */
-function ownerRole(author: { id: string; guest: boolean }, config: LinearConfig): string {
-  if (isOwner(author, config)) return "the owner";
-  return author.guest ? "workspace guest, not the owner" : "workspace member, not the owner";
+/** The author's role on a mirrored issue, as its rule names it. */
+function mirrorRole(author: { id: string; guest: boolean }, rule: MirrorRule | null): string {
+  if (rule) return rule.role(author);
+  return author.guest ? "workspace guest" : "workspace member";
 }
 
 /**
@@ -191,7 +190,7 @@ async function wakeOwnerItemAgent(
   ctx: PluginContext,
   companyId: string,
   task: Issue,
-  mirror: OwnerMirror,
+  mirror: MirrorRecord,
   commentId: string,
   now: number,
 ): Promise<boolean> {

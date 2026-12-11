@@ -233,15 +233,17 @@ export class LinearApi {
 
   /**
    * Create an issue as the app. The caller gives the issue id, so a retry
-   * with the same id cannot make a second issue (owner queue, ADR 0009).
+   * with the same id cannot make a second issue (ADR 0009, ADR 0010). A
+   * `parentId` makes it a sub-issue of that issue.
    */
   async createIssue(input: {
     id: string;
     teamId: string;
     title: string;
     description: string;
-    assigneeId: string;
+    assigneeId?: string;
     labelIds?: string[];
+    parentId?: string;
   }): Promise<LinearIssueRef> {
     const data = await this.graphql<{ issueCreate: { success: boolean; issue: RawIssueRef | null } }>(
       `mutation CreateOwnerIssue($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { id identifier url state { type } } } }`,
