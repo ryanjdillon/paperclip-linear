@@ -4,7 +4,7 @@ import { recordOnce, stableUuid } from "@ryanjdillon/paperclip-shared";
 import { interactionView, isOpen, isOwnerQuestion, ownerQuestionView, resolvedAnswer, type CardView } from "./cards.js";
 import { leadForAgent, leadForChatIssue, type MatrixConfig } from "./config.js";
 import type { HermesClient, OutboundMessage } from "./hermes.js";
-import { dropDecisions, enqueue, hasQueue, interactionItems, ownerQuestionItem, readQueue } from "./queue.js";
+import { dropDecisions, enqueue, finishIntent, hasQueue, interactionItems, ownerQuestionItem, readQueue } from "./queue.js";
 import { openCardsKey, ownCommentKey, SELF_ACTOR_KEY, sentKey, type OpenCard, type OutboundSubject } from "./state.js";
 
 /**
@@ -216,11 +216,14 @@ export async function syncCards(deps: RelayDeps, issueId: string): Promise<CardR
       if (outcome === "failed" || outcome === "rejected") report.failed++;
       continue;
     }
+    const wasSent = (await ctx.state.get(sentKey(`card:${interaction.id}`))) !== null;
+    // A decision answer that a failure cut off gets its comment first.
+    if (wasSent) await finishIntent(deps, interaction);
     if (deps.config.queueLeads.length > 0) {
       queued ??= await queuedSubjects(deps);
       if (queued.has(interaction.id)) await dropDecisions(deps, issueId, interaction.id);
     }
-    if ((await ctx.state.get(sentKey(`card:${interaction.id}`))) !== null) {
+    if (wasSent) {
       const outcome = await sendCardResolved(deps, interaction);
       if (outcome === "sent") report.resolved++;
       if (outcome === "failed" || outcome === "rejected") report.failed++;

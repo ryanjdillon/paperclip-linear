@@ -148,7 +148,25 @@ describe("the decision queue", () => {
         ],
       },
     });
-    const free = askCard("card-free", taskId, { createdAt: new Date(now + 2_000) });
+    // A card that allows own words through a freeText placeholder option.
+    const free = askCard("card-free", taskId, {
+      createdAt: new Date(now + 2_000),
+      payload: {
+        version: 1,
+        questions: [
+          {
+            id: "q1",
+            prompt: "Which supplier?",
+            selectionMode: "single",
+            options: [
+              { id: "opt-a", label: "Acme" },
+              { id: "opt-b", label: "Bolt" },
+              { id: "opt-own", label: "Other", freeText: true },
+            ],
+          },
+        ],
+      },
+    });
     const { deps, say, cards, states, comments, card, invoked, sent } = await setup({ issues: [oq], issueInteractions: [multi, free] });
     await syncOwnerQuestion(deps, oq);
     await syncCards(deps, taskId);
@@ -161,6 +179,8 @@ describe("the decision queue", () => {
     expect(await say("1, 3")).toBe("decided");
     expect((await card("card-multi"))?.result).toMatchObject({ answers: [{ questionId: "q1", optionIds: ["opt-a", "opt-c"] }] });
 
+    expect(cards().at(-1)?.options.map((o) => o.label)).toEqual(["Acme", "Bolt"]);
+    expect(cards().at(-1)?.decision?.other).toBe(true);
     expect(await say("Ask both for a quote first")).toBe("decided");
     expect((await card("card-free"))?.result).toMatchObject({ answers: [{ questionId: "q1", optionIds: [], otherText: "Ask both for a quote first" }] });
     expect(await comments(taskId)).toEqual(["Owner answer: Acme, Crate", "Owner answer: Ask both for a quote first"]);
@@ -210,7 +230,7 @@ describe("the decision queue", () => {
         { index: 2, label: "Norway", effect: "Start with the home market." },
         { index: 3, label: "Germany" },
       ],
-      decision: { id: "ask:card-2q:q2", position: 2, total: 2, context: "Question 2 of 2 on one card. Proposals", other: true },
+      decision: { id: "ask:card-2q:q2", position: 2, total: 2, context: "Question 2 of 2 on one card. Proposals", other: false },
     });
     // A sync while the card waits does not queue its first question again.
     await syncCards(deps, taskId);
@@ -235,20 +255,20 @@ describe("the decision queue", () => {
     await syncCards(deps, taskId);
     expect(await command("queue_pause")).toBe("paused");
     expect(states().at(-1)).toEqual({ type: "queue_state", lead: "cos", active: false, decisionId: null, event: "paused", waiting: 1, decided: 0 });
-    // Hermes sends no typed answers while paused, but a tap on the decision card still counts.
-    expect(await say("1", "ask:card-1:q1")).toBe("decided");
+    // A paused room is chat: no answer counts, also not a tap on the decision card.
+    expect(await say("1", "ask:card-1:q1")).toBe("not_current");
     const later = confirmCard("conf-1", taskId);
     harness.seed({ issueInteractions: [later] });
     const before = hermes.requests.length;
     await syncCards(deps, taskId);
     await syncCards(deps, taskId);
     expect(hermes.requests.slice(before).map((r) => r.body)).toEqual([
-      { type: "queue_state", lead: "cos", active: false, decisionId: null, event: "waiting", waiting: 1, decided: 1 },
+      { type: "queue_state", lead: "cos", active: false, decisionId: null, event: "waiting", waiting: 2, decided: 0 },
     ]);
     expect(cards()).toHaveLength(1);
     expect(await command("queue_resume")).toBe("resumed");
-    expect(cards().at(-1)?.decision?.id).toBe("conf:conf-1");
-    expect(states().at(-1)).toMatchObject({ event: "resumed", active: true, decisionId: "conf:conf-1" });
+    expect(cards().at(-1)?.decision?.id).toBe("ask:card-1:q1");
+    expect(states().at(-1)).toMatchObject({ event: "resumed", active: true, decisionId: "ask:card-1:q1" });
   });
 
   it("sends the current decision again on `decide`, under a new delivery id", async () => {
@@ -341,6 +361,56 @@ describe("the decision queue", () => {
     await reconcileCompany(deps);
     expect(cards().map((c) => c.decision?.id)).toEqual(["ask:card-1:q1"]);
     expect(hermes.requests.length).toBeGreaterThan(0);
+  });
+
+  it("refuses own words when the question does not allow them (no allowOther, no freeText)", async () => {
+    const { deps, say } = await setup({ issueInteractions: [askCard("card-1", taskId)] });
+    await syncCards(deps, taskId);
+    expect(await say("ask both")).toBe("bad_answer");
+  });
+
+  it("writes the missing comment when a crash cut off an answer after the card write", async () => {
+    const { deps, harness, card, comments, sent } = await setup({
+      issueInteractions: [askCard("card-1", taskId), confirmCard("conf-1", taskId, { createdAt: new Date(now) })],
+    });
+    await syncCards(deps, taskId);
+    const set = harness.ctx.state.set.bind(harness.ctx.state);
+    // The card write works; the record of the step after it fails.
+    const spy = vi.spyOn(harness.ctx.state, "set").mockImplementation(async (key, value) => {
+      if (key.stateKey.startsWith("matrix-event-resolved:")) throw new Error("state down");
+      return set(key, value);
+    });
+    const parsed = parseInbound({ type: "answer", decisionId: "ask:card-1:q1", issueId: null, interactionId: null, choice: null, text: "2", matrixEventId: "$crash" });
+    if ("problem" in parsed) throw new Error(parsed.problem);
+    await expect(handleInbound(deps, parsed.message)).rejects.toThrow("state down");
+    spy.mockRestore();
+    expect((await card("card-1"))?.status).toBe("answered");
+    expect(await comments(taskId)).toEqual([]);
+    // The next sync of the card finishes it: one comment, card_resolved, the next decision.
+    await syncCards(deps, taskId);
+    await syncCards(deps, taskId);
+    expect(await comments(taskId)).toEqual(["Owner answer: Bolt"]);
+    expect(sent().filter((m) => m.type === "card_resolved")).toEqual([
+      { type: "card_resolved", issueId: taskId, interactionId: "card-1", answer: "Bolt" },
+    ]);
+    expect((await readQueue(deps, "cos")).current).toBe("conf:conf-1");
+  });
+
+  it("never reuses a message number after a failure", async () => {
+    const { deps, harness, hermes } = await setup({ issueInteractions: [askCard("card-1", taskId)] });
+    const set = harness.ctx.state.set.bind(harness.ctx.state);
+    // The card goes to Hermes, then the queue state cannot be saved.
+    const spy = vi.spyOn(harness.ctx.state, "set").mockImplementation(async (key, value) => {
+      if (key.stateKey.startsWith("matrix-queue:")) throw new Error("state down");
+      return set(key, value);
+    });
+    await expect(syncCards(deps, taskId)).rejects.toThrow("state down");
+    spy.mockRestore();
+    // The queue was not saved, so the next sync starts it again: a new number, so the card goes again.
+    await syncCards(deps, taskId);
+    const cardsSent = hermes.requests.filter((r) => r.body.type === "card");
+    expect(cardsSent).toHaveLength(2);
+    expect(new Set(cardsSent.map((r) => r.headers[DELIVERY_HEADER])).size).toBe(2);
   });
 
   it("refuses `pause` for a lead without a queue", async () => {

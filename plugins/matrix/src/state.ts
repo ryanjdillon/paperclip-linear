@@ -33,6 +33,16 @@ export const answerWakesKey = (issueId: string) => instanceKey(`matrix-answer-wa
 /** The decision queue of one lead's room (DIL-1158); see `queue.ts`. */
 export const queueKey = (companyId: string, lead: string) => instanceKey(`matrix-queue:${companyId}:${lead}`);
 
+/** The number of the last message sent for a queue; saved before each send. */
+export const queueSeqKey = (companyId: string, lead: string) => instanceKey(`matrix-queue-seq:${companyId}:${lead}`);
+
+/**
+ * The owner's answer to a card, saved before the card write. When the write
+ * worked and a later step did not, the next sync of the card writes the
+ * missing `Owner answer:` comment and sends `card_resolved`.
+ */
+export const decisionIntentKey = (interactionId: string) => instanceKey(`matrix-decision-intent:${interactionId}`);
+
 /** The delivery-id prefix of inbound messages (dedupe). */
 export const INBOUND_DELIVERY_PREFIX = "matrix-delivery";
 

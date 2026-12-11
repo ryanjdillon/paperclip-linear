@@ -70,8 +70,12 @@ works as before. A decision resolved anywhere else is dropped from the queue.
   card says so.
 - The answers of a split card are only in the queue state until the last
   answer. A card that is cancelled in between loses them.
-- When the write of an answer works and the record of the step is lost (a
-  crash between them), a retry sees the card resolved and drops the
-  decision without the `Owner answer:` comment.
-- A tap on a decision card while the queue is paused counts; typed text
-  does not, because Hermes sends it as chat.
+- The answer to a card is saved as an intent before the card write. When
+  the write works and a later step fails, the next sync of the card writes
+  the missing `Owner answer:` comment once and sends `card_resolved`.
+- The message counter of a queue is saved before each send, so a failure
+  after a send never makes a later message reuse its delivery id.
+- Only an active queue takes answers. In a paused or idle room no answer
+  counts, also not a tap on the decision card.
+- On upgrade, the cards and owner questions that are open already go into
+  the queue and come again as decisions. This is expected.
