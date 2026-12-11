@@ -230,7 +230,7 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
   owner items are by the app, so the comment import skips them.
 - An agent comment on a mirrored issue goes to Linear with the key
   `mirror-comment:<Paperclip comment id>` in `outbound`, recorded before the
-  call (ADR 0010). On an owner item, the owner's answer (a person's comment,
+  call (ADR 0010). On an owner item, the owner's answer (the owner's comment,
   or one by an actor in `ownerQueue.answerActorIds`) goes out with the same
   key. A comment whose text has the import's first line never goes out, so
   imported comments do not echo.

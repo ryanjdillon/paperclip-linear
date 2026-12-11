@@ -92,8 +92,11 @@ that went back to an agent, gets no more agent comments.
 **The owner's answers (amendment, 2026-12-11).** On an owner item, the
 owner's answer given in Paperclip also goes to Linear, after the line "Owner
 answer (in Paperclip):", so the Linear issue shows the question and the
-answer. An answer is a comment by a person (`actorType: user`), or by an
-actor whose id is in `ownerQueue.answerActorIds` (empty by default). The list
+answer. An answer is a comment by the owner (`actorType: user` and the
+actor id is `ownerQueue.paperclipUserId`), or by an actor whose id is in
+`ownerQueue.answerActorIds` (empty by default). Other people's comments stay
+in Paperclip. An event without a comment id is skipped, so a comment is
+never matched to another actor's newer comment. The list
 is for a relay that answers for the owner with its own key; its actor type is
 not fixed. The list comes before the agent rule: a listed actor that
 comments as an agent is posted once, as an answer. Both kinds use the same

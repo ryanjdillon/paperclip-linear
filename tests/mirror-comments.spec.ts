@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { createTestHarness } from "@paperclipai/plugin-sdk/testing";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
-import { commentKey, handleCommentEvent, importedCommentBody } from "../src/comments.js";
+import { commentKey, handleCommentEvent, importedCommentBody, isImportedCommentBody } from "../src/comments.js";
 import type { LinearConfig } from "../src/config.js";
 import manifest from "../src/manifest.js";
 import { syncMirror } from "../src/mirror.js";
@@ -210,10 +210,70 @@ describe("the owner's answers on owner items", () => {
     expect(await harness.ctx.issues.listComments("pc-1", companyId)).toHaveLength(before);
   });
 
+  it("keeps another person's comment in Paperclip", async () => {
+    const comment = await harness.ctx.issues.createComment("pc-1", "I think B too.", companyId);
+    expect(await handleMirrorComment(deps, event(comment.id, "user", "user-other"))).toBe("skipped");
+    expect(linear.createdComments).toEqual([]);
+  });
+
+  it("skips an event without a comment id, also when a newer agent comment exists", async () => {
+    await harness.ctx.issues.createComment("pc-1", "Option B.", companyId);
+    await harness.ctx.issues.createComment("pc-1", "Agent progress.", companyId);
+    const noId = { ...event("x", "user", "user-owner"), payload: {} };
+    expect(await handleMirrorComment(deps, noId)).toBe("skipped");
+    expect(linear.createdComments).toEqual([]);
+  });
+
   it("posts a relay's agent comment as an agent comment when the relay is not allowlisted", async () => {
     const comment = await harness.ctx.issues.createComment("pc-1", "Option B.", companyId);
     const noAllowlist = { ...deps, config: answerConfig() };
     expect(await handleMirrorComment(noAllowlist, event(comment.id, "agent", "relay-1"))).toBe("posted");
     expect(linear.createdComments).toEqual([{ issueId: linearId, body: `${MIRROR_COMMENT_PREFIX}\n\nOption B.` }]);
+  });
+});
+
+describe("isImportedCommentBody", () => {
+  it("matches the import's own text", () => {
+    expect(isImportedCommentBody(importedCommentBody("Ryan", "owner", "lin-1", "https://linear.app/x#c", "Go."))).toBe(true);
+    expect(isImportedCommentBody(importedCommentBody("Ann (Ops)", "member", "lin-2", "https://linear.app/x#c", ""))).toBe(true);
+  });
+
+  it("does not match a person's text that only mentions the shape", () => {
+    expect(isImportedCommentBody("As before:\nRyan (owner; linear:lin-1) commented in Linear (https://x):\n\nGo.")).toBe(false);
+    expect(isImportedCommentBody("Ryan (owner) commented in Linear yesterday.")).toBe(false);
+    expect(isImportedCommentBody("Ann (Ops) said B.")).toBe(false);
+  });
+
+  it("matches a pasted import first line, which is why a person's paste is skipped and logged", () => {
+    // A person who pastes an import's first line as the start of a comment
+    // is skipped; the debug log names the actor.
+    expect(isImportedCommentBody("Ryan (owner; linear:lin-1) commented in Linear (https://x):")).toBe(true);
+  });
+});
+
+describe("the worker passes owner answers to the handler", () => {
+  it("posts a user event, and skips one without a comment id", async () => {
+    tokenSources.clear();
+    clearMirrorCaches();
+    const raw = {
+      linearOrganizationId: "org-1",
+      webhookSecret: { type: "secret_ref", secretId: "s1" },
+      linearClientId: "client-answers",
+      linearClientSecret: { type: "secret_ref", secretId: "s2" },
+      mode: "act",
+      ownerQueue: { teamId: "team-1", assigneeLinearUserId: "lin-owner", paperclipUserId: "user-owner" },
+    };
+    const worker = createTestHarness({ manifest, config: raw });
+    worker.seed({ issues: [ownerIssue("pc-1", { createdByAgentId: "agent-ceo" })] });
+    const workerLinear = fakeLinear({ labels: [], projectId: null });
+    const ownerConfig = config("act", { ownerQueue: raw.ownerQueue });
+    await syncMirror({ ctx: worker.ctx, linear: workerLinear.api, companyId, config: ownerConfig }, (await worker.ctx.issues.get("pc-1", companyId))!);
+    workerLinear.createdComments.length = 0;
+    const comment = await worker.ctx.issues.createComment("pc-1", "Option B.", companyId);
+    const userEvent = { ...commentEvent(comment.id, "user"), actorId: "user-owner" };
+    await handleMirrorCommentEvent(worker.ctx, { ...userEvent, payload: {} }, workerLinear.fetch);
+    expect(workerLinear.createdComments).toEqual([]);
+    await handleMirrorCommentEvent(worker.ctx, userEvent, workerLinear.fetch);
+    expect(workerLinear.createdComments).toEqual([{ issueId: ownerIssueUuid(companyId, "pc-1"), body: `${OWNER_ANSWER_PREFIX}\n\nOption B.` }]);
   });
 });

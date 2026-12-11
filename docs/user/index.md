@@ -76,8 +76,9 @@ plugin does it for them (ADR 0009).
 - An agent's comment on the Paperclip issue goes to the Linear issue, after
   the line "From the Paperclip agent:" (ADR 0010).
 - Your answer in Paperclip goes there too, after the line "Owner answer (in
-  Paperclip):": a comment by a person, or by an actor in
+  Paperclip):": your own comment, or one by an actor in
   `ownerQueue.answerActorIds` (for example a relay that answers for you).
+  Other people's Paperclip comments stay in Paperclip.
   It does not wake anyone. An answer to a question card goes to Linear only
   when it is also written as a comment, because Paperclip sends no event
   for a card answer.
