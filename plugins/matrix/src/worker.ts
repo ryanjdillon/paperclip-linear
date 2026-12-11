@@ -5,7 +5,7 @@ import { HermesClient, type Fetch } from "./hermes.js";
 import { RECONCILE_JOB, reconcileCompany } from "./reconcile.js";
 import { handleCommentEvent, handleIssueEvent, handleRunFinished, type RelayDeps } from "./relay.js";
 import { COMPANIES_KEY, sinceKey } from "./state.js";
-import { handleOwnerChatWebhook } from "./webhook.js";
+import { answerFor, handleOwnerChatWebhook } from "./webhook.js";
 
 let ctx: PluginContext | undefined;
 
@@ -97,10 +97,12 @@ const plugin = definePlugin({
     if (!ctx) return;
     const context = ctx;
     const fetch = hostFetch(context);
-    await handleOwnerChatWebhook(context, input, {
+    const outcome = await handleOwnerChatWebhook(context, input, {
       secrets,
       relayDeps: async (companyId, config, now) => relayDepsFor(context, fetch, companyId, config, now),
     });
+    // A refused delivery throws, so the host answers 502 with the reason (contract v1.1).
+    answerFor(outcome);
   },
 
   async onHealth() {

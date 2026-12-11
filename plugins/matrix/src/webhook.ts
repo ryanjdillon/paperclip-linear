@@ -1,7 +1,7 @@
 import type { PluginContext, PluginWebhookInput } from "@paperclipai/plugin-sdk";
 import { instanceKey, recordDelivery, type SecretCache } from "@ryanjdillon/paperclip-shared";
 import { parseConfig, type MatrixConfig } from "./config.js";
-import { handleInbound, parseInbound, type InboundOutcome } from "./inbound.js";
+import { handleInbound, parseInbound, REFUSED_OUTCOMES, type InboundOutcome } from "./inbound.js";
 import type { RelayDeps } from "./relay.js";
 import { checkOwnerChatDelivery, type OwnerChatCheck } from "./signing.js";
 import { COMPANIES_KEY, INBOUND_DELIVERY_PREFIX } from "./state.js";
@@ -12,11 +12,44 @@ export const OWNER_CHAT_ENDPOINT = "owner-chat";
 export type WebhookOutcome =
   | "ignored_endpoint"
   | "not_configured"
-  | "rejected"
+  | "bad_signature"
+  | "missing_headers"
   | "stale"
   | "duplicate"
   | "invalid"
   | InboundOutcome;
+
+/**
+ * Outcomes that did nothing and that a retry cannot change. The host lets a
+ * plugin answer only 200 (it returns) or 502 (it throws), and puts the
+ * error message in the 502 body. So the worker throws `RefusedDelivery` for
+ * these, and Hermes reads `owner-chat refused: <reason>` in the body as a
+ * failure that it must not retry (contract v1.1).
+ */
+export const REFUSED_WEBHOOK_OUTCOMES: readonly WebhookOutcome[] = [
+  "not_configured",
+  "bad_signature",
+  "missing_headers",
+  "stale",
+  "invalid",
+  ...REFUSED_OUTCOMES,
+];
+
+/** The prefix of the error that marks a refused delivery in the host's 502 body. */
+export const REFUSED_PREFIX = "owner-chat refused: ";
+
+export class RefusedDelivery extends Error {
+  constructor(readonly reason: WebhookOutcome) {
+    super(`${REFUSED_PREFIX}${reason}`);
+    this.name = "RefusedDelivery";
+  }
+}
+
+/** Throw `RefusedDelivery` for an outcome in `REFUSED_WEBHOOK_OUTCOMES`; return the others. */
+export function answerFor(outcome: WebhookOutcome): WebhookOutcome {
+  if (REFUSED_WEBHOOK_OUTCOMES.includes(outcome)) throw new RefusedDelivery(outcome);
+  return outcome;
+}
 
 /** What the webhook needs besides the host context. */
 export interface WebhookEnv {
@@ -37,15 +70,16 @@ interface Candidate {
 }
 
 /**
- * Handle one delivery from Hermes. The host answers 200 when this returns
- * and 502 when it throws; a plugin cannot answer 401. So:
+ * Handle one delivery from Hermes and return what happened. The worker
+ * passes the outcome to `answerFor`, which throws for a refused one. So:
  *
- * - a bad signature, checked against a fresh secret, returns `rejected`
- *   (200, nothing done, logged): the plugin has nothing to retry;
+ * - a bad signature, checked against a fresh secret, returns
+ *   `bad_signature`; nothing is done;
  * - a signature mismatch that cannot be checked against a fresh secret yet
- *   throws, so a real message signed with a rotated secret comes again;
- * - a stale timestamp returns `stale` (200, nothing done);
- * - a failed write throws (502), and Hermes sends the message again.
+ *   throws a plain error, so a real message signed with a rotated secret
+ *   comes again;
+ * - a stale timestamp returns `stale`; nothing is done;
+ * - a failed write throws a plain error, and Hermes sends the message again.
  *
  * A webhook carries no Paperclip company: the company is the one whose
  * inbound secret signed the delivery.
@@ -72,13 +106,13 @@ export async function handleOwnerChatWebhook(
   }
   const match = await matchCompany(ctx, input, env.secrets, candidates, now);
   if (!match) {
-    ctx.logger.warn("Rejected an owner-chat delivery with a bad signature");
-    return "rejected";
+    ctx.logger.warn("Refused an owner-chat delivery with a bad signature");
+    return "bad_signature";
   }
   const { candidate, check } = match;
   if (!check.ok) {
-    ctx.logger.warn("Rejected an owner-chat delivery", { companyId: candidate.companyId, reason: check.reason });
-    return check.reason === "stale" ? "stale" : "rejected";
+    ctx.logger.warn("Refused an owner-chat delivery", { companyId: candidate.companyId, reason: check.reason });
+    return check.reason;
   }
   const { companyId, config } = candidate;
   if (!(await recordDelivery(ctx.state, INBOUND_DELIVERY_PREFIX, check.deliveryId, now))) return "duplicate";

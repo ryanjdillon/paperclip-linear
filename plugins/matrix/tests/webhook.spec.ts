@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { instanceKey, MIN_REFRESH_INTERVAL_MS, SecretCache } from "@ryanjdillon/paperclip-shared";
 import { handleOwnerChatWebhook } from "../src/webhook.js";
+import plugin from "../src/worker.js";
 import { chatIssueId, delivery, fakeHermes, now, ownerUserId, setupHarness, webhookEnv } from "./fakes.js";
 
 const message = { type: "owner_message", lead: "cos", matrixEventId: "$event-1", text: "What is the status of the POC?" };
@@ -48,6 +49,27 @@ describe("owner-chat webhook", () => {
     expect(await harness.ctx.issues.listComments(chatIssueId, "company-1")).toHaveLength(0);
   });
 
+  it("throws a refusal for the host's 502 body when a delivery is refused, and returns otherwise", async () => {
+    const onWebhook = plugin.definition.onWebhook!;
+    vi.useFakeTimers({ now: Date.now(), toFake: ["Date"] });
+    try {
+      await expect(onWebhook(delivery(message, { id: "d-6", timestampMs: Date.now() }))).resolves.toBeUndefined();
+      await expect(onWebhook(delivery(message, { id: "d-8", timestampMs: Date.now() - 120_000 }))).rejects.toThrow(
+        /^owner-chat refused: stale$/,
+      );
+      await expect(onWebhook(delivery({ ...message, lead: "nobody" }, { id: "d-7", timestampMs: Date.now() }))).rejects.toThrow(
+        "owner-chat refused: unknown_lead",
+      );
+      vi.setSystemTime(Date.now() + MIN_REFRESH_INTERVAL_MS);
+      await expect(onWebhook(delivery(message, { secret: "forged", id: "d-9", timestampMs: Date.now() }))).rejects.toThrow(
+        /^owner-chat refused: bad_signature$/,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await harness.ctx.issues.listComments(chatIssueId, "company-1")).toHaveLength(1);
+  });
+
   it("ignores other endpoints", async () => {
     expect(await handleOwnerChatWebhook(harness.ctx, delivery(message, { endpointKey: "other" }), env, now)).toBe("ignored_endpoint");
   });
@@ -87,7 +109,7 @@ describe("owner-chat webhook", () => {
       expect(await handleOwnerChatWebhook(harness.ctx, delivery(message, { secret: "inbound-1", id: "d-0" }), env, now)).toBe("relayed");
       vi.setSystemTime(Date.now() + MIN_REFRESH_INTERVAL_MS);
       const forged = delivery({ ...message, matrixEventId: "$event-2" }, { secret: "forged", id: "d-1" });
-      expect(await handleOwnerChatWebhook(harness.ctx, forged, env, now)).toBe("rejected");
+      expect(await handleOwnerChatWebhook(harness.ctx, forged, env, now)).toBe("bad_signature");
       expect(harness.getState(instanceKey("matrix-delivery:d-1"))).toBeUndefined();
       expect(await harness.ctx.issues.listComments(chatIssueId, "company-1")).toHaveLength(1);
     });

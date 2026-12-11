@@ -75,14 +75,21 @@ does not change `packages/shared`.
 
 ## Consequences
 
-- The host answers 200 or 502, never 401. A bad signature checked against a
-  fresh secret gets 200 and nothing is done; Hermes must read the plugin log
-  for it. Hermes must sign each retry with a new timestamp.
+- The host answers 200 or 502, never 401, and writes the body itself; only
+  the error message of a 502 comes from the plugin. So a refused delivery
+  (a bad signature checked against a fresh secret, a stale timestamp, an
+  unknown lead, and the like) throws `owner-chat refused: <reason>`, and
+  Hermes does not retry it (contract v1.1, in the README). Hermes must sign
+  each retry with a new timestamp.
 - A card with more than one question goes to the owner to read, with no
   options; an answer from Matrix is only a comment.
 - An owner question is assigned to the owner, so the owner's comment wakes
-  no agent. The asking agent sees the answer on its next run, or through the
-  Linear mirror. Waking it needs `agents.invoke`, which this plugin does not
-  have.
-- When a card answer succeeds and its comment then fails, the retry finds
-  the card resolved and writes no comment.
+  no agent, and the Linear copy of the answer is the Linear app's and wakes
+  nobody. The plugin wakes the issue's `createdByAgentId` with
+  `agents.invoke`, as the Linear plugin does for owner items: a fixed
+  prompt, once for each Matrix event, at most 6 times an hour for each
+  issue.
+- Each step of an answer (resolve the card, write the comment, wake the
+  asker) has a record under the Matrix event id. When the card answer
+  works and the comment fails, the retry finds the card resolved by this
+  event and writes the missing comment.
