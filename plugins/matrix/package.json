@@ -1,6 +1,6 @@
 {
   "name": "@ryanjdillon/paperclip-matrix",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "type": "module",
   "private": true,
   "description": "Relays between Paperclip leads and the owner's Matrix rooms, through Hermes",
