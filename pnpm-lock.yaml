@@ -244,6 +244,30 @@ importers:
         specifier: ^5.1.0
         version: 5.1.2(@types/node@24.19.4)(vite@7.3.8(@types/node@24.19.4))
 
+  plugins/matrix:
+    devDependencies:
+      '@paperclipai/plugin-sdk':
+        specifier: 2026.1117.0
+        version: 2026.1117.0(patch_hash=d9793fea902996cbdd31e0d24fc990512820c70559a5fd2e1254308b4b746a93)(react@19.3.1)
+      '@paperclipai/shared':
+        specifier: 2026.1117.0
+        version: 2026.1117.0
+      '@ryanjdillon/paperclip-shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      '@types/node':
+        specifier: ^24.0.0
+        version: 24.19.4
+      esbuild:
+        specifier: ^0.28.2
+        version: 0.28.2
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+      vitest:
+        specifier: ^5.1.0
+        version: 5.1.2(@types/node@24.19.4)(vite@7.3.8(@types/node@24.19.4))
+
 packages:
 
   '@esbuild/aix-ppc64@0.28.2':
