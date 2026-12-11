@@ -103,9 +103,12 @@ error message. So v1.1 marks a refused delivery with the error message
 The reasons of a refusal are `bad_signature` (checked against a freshly
 resolved secret), `missing_headers`, `stale` (timestamp more than 60 s
 off), `invalid` (the body does not match the contract), `unknown_lead`,
-`not_found` (no such issue or card), `not_for_owner` (the card or issue
-does not wait on the owner), `bad_choice` (no option with that index), and
-`not_configured`. A refused message with a Matrix event id can be sent
+`not_found` (no such issue or card, or one that the plugin did not send to
+Hermes), `not_for_owner` (the card or issue does not wait on the owner),
+`bad_choice` (no option with that index), `already_answered` (someone
+answered the card first; the owner's answer did not count, no answer
+comment is written, and a `card_resolved` with the real result follows),
+and `not_configured`. A refused message with a Matrix event id can be sent
 again, corrected, under a new delivery id.
 
 Hermes must sign each retry again with a new timestamp, under the same
@@ -115,6 +118,15 @@ To Hermes, the plugin sends each message up to 3 times (waits of 1 s and
 4 s) on a 5xx or a network error, under one delivery id. A 4xx is not
 retried. A message that is not sent stays unsent, and the next event or the
 reconcile job sends it again.
+
+### What the reconcile job does not catch
+
+The reconcile job is a backstop only for the chat issues, the open owner
+questions, and the cards that were already sent. It does not list the
+cards on other issues. A card on a task issue that an agent made in a run
+that failed (no `agent.run.finished`) and with no agent comment after it
+is not sent to the owner until a later comment or finished run on that
+issue. A follow-up issue tracks this.
 
 ## Deploy
 

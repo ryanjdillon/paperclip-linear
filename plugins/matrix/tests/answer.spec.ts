@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { sentKey, type OutboundSubject } from "../src/state.js";
 import { handleOwnerChatWebhook } from "../src/webhook.js";
 import {
   askCard,
@@ -8,6 +9,7 @@ import {
   delivery,
   fakeHermes,
   issue,
+  member,
   now,
   ownerQuestion,
   ownerUserId,
@@ -21,8 +23,17 @@ function answer(extra: Record<string, unknown>, id = "d-1") {
   return delivery({ type: "answer", issueId: taskId, interactionId: null, choice: null, text: null, matrixEventId: `$${id}`, ...extra }, { id });
 }
 
-async function setup(seed: Parameters<typeof setupHarness>[0] = {}) {
+/** Record a card or an owner question as sent to Hermes; the plugin answers only those. */
+async function markSent(harness: Awaited<ReturnType<typeof setupHarness>>, subject: OutboundSubject) {
+  await harness.ctx.state.set(sentKey(subject), { at: "x", deliveryId: "x" });
+}
+
+async function setup(seed: Parameters<typeof setupHarness>[0] = {}, opts: { sent?: boolean } = {}) {
   const harness = await setupHarness({ ...seed, issues: [issue(taskId), ownerQuestion(), ...(seed.issues ?? [])] });
+  if (opts.sent !== false) {
+    await markSent(harness, "owner-question:issue-oq-1");
+    for (const i of seed.issueInteractions ?? []) await markSent(harness, `card:${i.id}`);
+  }
   const hermes = fakeHermes();
   const env = webhookEnv(harness, hermes.fetch);
   const comments = async (issueId = taskId) => harness.ctx.issues.listComments(issueId, companyId);
@@ -133,6 +144,49 @@ describe("answers from Matrix", () => {
     expect(hermes.requests.filter((r) => r.body.type === "card_resolved")).toHaveLength(1);
   });
 
+  it("refuses a card and an owner question that the plugin did not send", async () => {
+    const { harness, env, comments, card } = await setup({ issueInteractions: [askCard("card-1", taskId)] }, { sent: false });
+    expect(await handleOwnerChatWebhook(harness.ctx, answer({ interactionId: "card-1", choice: { index: 1 } }), env, now)).toBe("not_found");
+    expect(await handleOwnerChatWebhook(harness.ctx, answer({ issueId: "issue-oq-1", choice: { index: 1 } }, "d-2"), env, now)).toBe("not_found");
+    expect((await card("card-1"))?.status).toBe("pending");
+    expect(await comments()).toHaveLength(0);
+    expect(await comments("issue-oq-1")).toHaveLength(0);
+  });
+
+  it("writes no answer comment when someone else answered first, and reports the real result", async () => {
+    const { harness, hermes, env, comments } = await setup({
+      issueInteractions: [askCard("card-1", taskId)],
+      accessMembers: [member("user-other")],
+    });
+    const original = harness.ctx.issues.answerQuestions.bind(harness.ctx.issues);
+    harness.ctx.issues.answerQuestions = async (issueId, interactionId, input, cid) => {
+      // The other member's answer lands between the plugin's read and its call.
+      await original(issueId, interactionId, { answers: [{ questionId: "q1", optionIds: ["opt-a"] }], actorUserId: "user-other" }, cid);
+      return original(issueId, interactionId, input, cid);
+    };
+    expect(await handleOwnerChatWebhook(harness.ctx, answer({ interactionId: "card-1", choice: { index: 2 } }), env, now)).toBe("already_answered");
+    expect(await comments()).toHaveLength(0);
+    expect(hermes.requests.map((r) => r.body)).toEqual([
+      { type: "card_resolved", issueId: taskId, interactionId: "card-1", answer: "Acme" },
+    ]);
+  });
+
+  it("writes the missing comment when the card holds this answer and the step record is lost", async () => {
+    const answered = askCard("card-1", taskId, {
+      status: "answered",
+      resolvedByUserId: ownerUserId,
+      result: { version: 1, answers: [{ questionId: "q1", optionIds: ["opt-b"] }], summaryMarkdown: "Owner answer: Bolt" },
+    });
+    const { harness, env, comments } = await setup({ issueInteractions: [answered] });
+    expect(await handleOwnerChatWebhook(harness.ctx, answer({ interactionId: "card-1", choice: { index: 2 } }), env, now)).toBe("answered");
+    expect((await comments()).map((c) => c.body)).toEqual(["Owner answer: Bolt"]);
+    // The same tap again, as a new Matrix event, finds the comment and writes nothing.
+    expect(await handleOwnerChatWebhook(harness.ctx, answer({ interactionId: "card-1", choice: { index: 2 } }, "d-3"), env, now)).toBe("already_resolved");
+    // Another answer, which the card does not hold, writes nothing.
+    expect(await handleOwnerChatWebhook(harness.ctx, answer({ interactionId: "card-1", choice: { index: 1 } }, "d-2"), env, now)).toBe("already_resolved");
+    expect(await comments()).toHaveLength(1);
+  });
+
   it("refuses an option index the card does not have, and writes nothing", async () => {
     const { harness, env, comments, card } = await setup({ issueInteractions: [askCard("card-1", taskId)] });
     expect(await handleOwnerChatWebhook(harness.ctx, answer({ interactionId: "card-1", choice: { index: 3 } }), env, now)).toBe("bad_choice");
@@ -145,7 +199,8 @@ describe("answers from Matrix", () => {
   it("does not answer a card for an agent, or an issue that is not an owner question", async () => {
     const { harness, env, comments } = await setup({ issueInteractions: [askCard("card-1", taskId, { addresseeAgentId: "agent-x" })] });
     expect(await handleOwnerChatWebhook(harness.ctx, answer({ interactionId: "card-1", choice: { index: 1 } }), env, now)).toBe("not_for_owner");
-    expect(await handleOwnerChatWebhook(harness.ctx, answer({ choice: { index: 1 } }, "d-2"), env, now)).toBe("not_for_owner");
+    // The task issue is not an owner question, so the plugin never sent it.
+    expect(await handleOwnerChatWebhook(harness.ctx, answer({ choice: { index: 1 } }, "d-2"), env, now)).toBe("not_found");
     expect(await comments()).toHaveLength(0);
   });
 

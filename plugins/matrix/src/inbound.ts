@@ -4,7 +4,7 @@ import { recordOnce } from "@ryanjdillon/paperclip-shared";
 import { interactionView, isAddressedToOwner, isOpen, isOwnerQuestion, ownerQuestionView, type CardView } from "./cards.js";
 import type { MatrixConfig } from "./config.js";
 import { markOwnComment, sendCardResolved, sendOwnerQuestionResolved, type RelayDeps } from "./relay.js";
-import { answerStepKey, answerWakesKey, matrixEventKey } from "./state.js";
+import { answerStepKey, answerWakesKey, matrixEventKey, sentKey } from "./state.js";
 
 /**
  * The inbound side: messages from Hermes become Paperclip writes, attributed
@@ -86,11 +86,12 @@ export type InboundOutcome =
   | "not_for_owner"
   | "bad_choice"
   | "already_resolved"
+  | "already_answered"
   | "answered"
   | "commented";
 
 /** Outcomes that did nothing because the message cannot be acted on; Hermes must not retry them. */
-export const REFUSED_OUTCOMES: readonly InboundOutcome[] = ["unknown_lead", "not_found", "not_for_owner", "bad_choice"];
+export const REFUSED_OUTCOMES: readonly InboundOutcome[] = ["unknown_lead", "not_found", "not_for_owner", "bad_choice", "already_answered"];
 
 /**
  * Act on one message once for its Matrix event id. A write that throws gives
@@ -200,6 +201,10 @@ async function answer(deps: RelayDeps, message: AnswerMessage): Promise<InboundO
   const issue = await ctx.issues.get(message.issueId, companyId);
   if (!issue) return "not_found";
   const commented = (await ctx.state.get(answerStepKey(message.matrixEventId, "comment"))) !== null;
+  // The plugin acts only on what it sent to the owner: a message cannot make
+  // it answer a card or an issue that Hermes never showed.
+  const subject = message.interactionId === null ? `owner-question:${issue.id}` as const : `card:${message.interactionId}` as const;
+  if ((await ctx.state.get(sentKey(subject))) === null) return "not_found";
   if (message.interactionId === null) {
     // An owner question: the answer is the owner's comment on it.
     if (!isOwnerQuestion(issue, config.ownerUserId)) return "not_for_owner";
@@ -221,15 +226,28 @@ async function answer(deps: RelayDeps, message: AnswerMessage): Promise<InboundO
   const label = view ? chosenLabel(view, message.choice) : null;
   if (label === undefined) return "bad_choice";
   const resolvedKey = answerStepKey(message.matrixEventId, "resolved");
-  // This event resolved the card before a later step failed: finish the steps.
-  const resolvedHere = (await ctx.state.get(resolvedKey)) !== null;
+  // This event resolved the card before a later step failed: finish the
+  // steps. The step record can be lost between the answer and its record,
+  // so a card that holds this answer from the owner counts too.
+  const resolvedHere =
+    interaction.status !== "pending" &&
+    ((await ctx.state.get(resolvedKey)) !== null ||
+      (holdsThisAnswer(interaction, message, label, config.ownerUserId) &&
+        !(await hasOwnerComment(deps, issue.id, answerComment(label, message.text)))));
   if (interaction.status !== "pending" && !resolvedHere) {
     await sendCardResolved(deps, interaction);
     return "already_resolved";
   }
   let resolved: IssueThreadInteraction | null = resolvedHere ? interaction : null;
   if (!resolvedHere && view?.answerable) {
-    resolved = await resolveCard(ctx, companyId, config, interaction, message, label);
+    const result = await resolveCard(ctx, companyId, config, interaction, message, label);
+    if (result && !result.applied) {
+      // Someone answered first. The owner's answer did not count, so no
+      // comment says it did; Hermes gets the real result.
+      await sendCardResolved(deps, result.interaction);
+      return "already_answered";
+    }
+    resolved = result?.interaction ?? null;
     if (resolved) await ctx.state.set(resolvedKey, resolved.status);
   }
   // The answer is first: a human comment can supersede a pending card. The
@@ -240,9 +258,31 @@ async function answer(deps: RelayDeps, message: AnswerMessage): Promise<InboundO
   return resolved ? "answered" : "commented";
 }
 
+/** True when the issue has a comment by the owner with this text, for example the answer of an earlier tap. */
+async function hasOwnerComment(deps: RelayDeps, issueId: string, body: string): Promise<boolean> {
+  const comments = await deps.ctx.issues.listComments(issueId, deps.companyId);
+  return comments.some((c) => c.authorUserId === deps.config.ownerUserId && c.body === body);
+}
+
 /**
- * Resolve a card as the owner. Returns the card after the call, or null
- * when the message cannot resolve it; the comment then carries the answer.
+ * True when a resolved card holds this message's answer from the owner: the
+ * same summary for questions, the same action for a confirmation.
+ */
+function holdsThisAnswer(interaction: IssueThreadInteraction, message: AnswerMessage, label: string | null, ownerUserId: string): boolean {
+  if (interaction.resolvedByUserId !== ownerUserId) return false;
+  if (interaction.kind === "ask_user_questions") {
+    return interaction.status === "answered" && interaction.result?.summaryMarkdown === answerComment(label, message.text);
+  }
+  if (interaction.kind === "request_confirmation" && message.choice) {
+    return interaction.status === (message.choice.index === 1 ? "accepted" : "rejected");
+  }
+  return false;
+}
+
+/**
+ * Resolve a card as the owner. Returns the host's result, or null when the
+ * message cannot resolve the card; the comment then carries the answer.
+ * `applied: false` means that the card was resolved before this call.
  */
 async function resolveCard(
   ctx: PluginContext,
@@ -251,7 +291,7 @@ async function resolveCard(
   interaction: IssueThreadInteraction,
   message: AnswerMessage,
   label: string | null,
-): Promise<IssueThreadInteraction | null> {
+): Promise<{ interaction: IssueThreadInteraction; applied: boolean } | null> {
   const actorUserId = config.ownerUserId;
   if (interaction.kind === "request_confirmation") {
     if (!message.choice) return null;
@@ -262,7 +302,7 @@ async function resolveCard(
       { action, actorUserId, ...(action === "reject" && message.text ? { reason: message.text } : {}) },
       companyId,
     );
-    return result.interaction;
+    return result;
   }
   if (interaction.kind === "ask_user_questions") {
     const [question] = interaction.payload.questions;
@@ -277,7 +317,7 @@ async function resolveCard(
       { answers, summaryMarkdown: answerComment(label, message.text), actorUserId },
       companyId,
     );
-    return result.interaction;
+    return result;
   }
   return null;
 }
