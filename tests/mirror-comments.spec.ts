@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { createTestHarness } from "@paperclipai/plugin-sdk/testing";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
-import { handleCommentEvent } from "../src/comments.js";
+import { commentKey, handleCommentEvent } from "../src/comments.js";
 import type { LinearConfig } from "../src/config.js";
 import manifest from "../src/manifest.js";
 import { syncMirror } from "../src/mirror.js";
@@ -9,7 +9,7 @@ import { handleMirrorComment, MIRROR_COMMENT_PREFIX } from "../src/mirror-commen
 import { clearMirrorCaches, ownerMirrorKey, type MirrorRecord } from "../src/mirror-state.js";
 import { teamIssueUuid } from "../src/team-rule.js";
 import { handleMirrorCommentEvent, tokenSources } from "../src/worker.js";
-import { appUserId, companyId, config, fakeLinear, humanComment, ownerIssue } from "./fakes.js";
+import { appUserId, companyId, config, fakeLinear, humanComment, ownerIssue, type FakeComment } from "./fakes.js";
 
 const label = (name: string) => ({ id: `pl-${name}`, companyId, name, color: "#000", createdAt: new Date(), updatedAt: new Date() });
 const teamIssue = (id: string) => ownerIssue(id, { assigneeUserId: null, labels: [label("linear:BRY")] });
@@ -62,16 +62,26 @@ describe("agent comments on mirrored issues", () => {
     expect(linear.createdComments).toEqual([]);
   });
 
-  it("does not import the posted comment back from Linear", async () => {
-    const posted = humanComment("lin-c-1", {
-      issueId: linearId,
-      body: `${MIRROR_COMMENT_PREFIX}\n\nDone.`,
-      user: { id: appUserId, name: "Paperclip", displayName: "paperclip", app: true },
-    });
-    linear = fakeLinear({ labels: [], projectId: null }, [], [posted]);
-    const outcome = await handleCommentEvent({ ...deps, linear: linear.api }, { action: "create", data: { id: "lin-c-1", issueId: linearId } });
-    expect(outcome).toBe("by_app");
-    expect((await harness.ctx.issues.listComments("pc-1", companyId)).map((c) => c.body)).toEqual([]);
+  it("does not import its own posted comment back from Linear", async () => {
+    // Linear answers the comment query with what it stored for the post.
+    const stored: FakeComment[] = [];
+    linear = fakeLinear({ labels: [], projectId: null }, [], stored);
+    const roundTrip = { ...deps, linear: linear.api };
+    const comment = await harness.ctx.issues.createComment("pc-1", "Filed BRY-746.", companyId);
+    expect(await handleMirrorComment(roundTrip, commentEvent(comment.id, "agent"))).toBe("posted");
+    const [posted] = linear.createdComments;
+    stored.push(
+      humanComment("lin-c-1", {
+        issueId: posted.issueId,
+        body: posted.body,
+        url: "https://linear.app/x/issue/BRY-746#comment-lin-c-1",
+        user: { id: appUserId, name: "Paperclip", displayName: "paperclip", app: true },
+      }),
+    );
+    const before = (await harness.ctx.issues.listComments("pc-1", companyId)).length;
+    expect(await handleCommentEvent(roundTrip, { action: "create", data: { id: "lin-c-1", issueId: posted.issueId } })).toBe("by_app");
+    expect(await harness.ctx.issues.listComments("pc-1", companyId)).toHaveLength(before);
+    expect(harness.getState(commentKey("lin-c-1"))).toBeUndefined();
   });
 
   it("sends no comment to a closed mirror or to an owner item that went back to an agent", async () => {
