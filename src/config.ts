@@ -63,6 +63,12 @@ export interface OwnerQueueConfig {
    * owner items, so issues of other people never go to the owner's Linear.
    */
   paperclipUserId: string;
+  /**
+   * Paperclip actor ids whose comments on an owner item are the owner's
+   * answers, for example a relay that answers for the owner. A person's
+   * comment is an answer without this list. Empty by default.
+   */
+  answerActorIds?: string[];
 }
 
 /**
@@ -111,6 +117,12 @@ export const configSchema = {
         paperclipUserId: { type: "string", title: "The owner's Paperclip user id (required)" },
         labelId: { type: "string", title: "Linear label id for owner items" },
         labelName: { type: "string", title: "Linear label name for owner items (or labelId)" },
+        answerActorIds: {
+          type: "array",
+          items: { type: "string" },
+          title: "Actor ids whose comments are the owner's answers",
+          description: "Paperclip actor ids (for example a relay) whose comments on an owner item go to Linear as the owner's answer",
+        },
       },
     },
     mirrorTeams: {
@@ -211,7 +223,7 @@ export function parseConfig(raw: Record<string, unknown>): { config: LinearConfi
   };
 }
 
-const OWNER_QUEUE_KEYS = ["teamId", "assigneeLinearUserId", "labelId", "labelName", "paperclipUserId"];
+const OWNER_QUEUE_KEYS = ["teamId", "assigneeLinearUserId", "labelId", "labelName", "paperclipUserId", "answerActorIds"];
 
 /**
  * Parse `ownerQueue`. An absent value or an empty object turns the owner
@@ -223,20 +235,30 @@ function parseOwnerQueue(value: unknown, problems: string[]): OwnerQueueConfig |
     problems.push("ownerQueue must be an object");
     return undefined;
   }
-  const entries = Object.entries(value as Record<string, unknown>).filter(([, v]) => v !== undefined && v !== "");
+  // The operator form saves an empty list for an empty field; it counts as unset.
+  const entries = Object.entries(value as Record<string, unknown>).filter(
+    ([, v]) => v !== undefined && v !== "" && !(Array.isArray(v) && v.length === 0),
+  );
   if (entries.length === 0) return undefined;
   const queue = Object.fromEntries(entries);
   const before = problems.length;
   for (const key of Object.keys(queue)) {
     if (!OWNER_QUEUE_KEYS.includes(key)) problems.push(`ownerQueue.${key} is not a known field`);
-    else if (typeof queue[key] !== "string" || queue[key].trim() === "") problems.push(`ownerQueue.${key} must be a non-empty string`);
+    else if (key === "answerActorIds") {
+      const ids = queue[key];
+      if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string" || id.trim() === "")) {
+        problems.push("ownerQueue.answerActorIds must be a list of non-empty strings");
+      }
+    } else if (typeof queue[key] !== "string" || queue[key].trim() === "") problems.push(`ownerQueue.${key} must be a non-empty string`);
   }
   if (queue.teamId === undefined) problems.push("ownerQueue.teamId is required");
   if (queue.assigneeLinearUserId === undefined) problems.push("ownerQueue.assigneeLinearUserId is required");
   if (queue.paperclipUserId === undefined) problems.push("ownerQueue.paperclipUserId is required");
   if (queue.labelId !== undefined && queue.labelName !== undefined) problems.push("ownerQueue needs labelId or labelName, not both");
   if (problems.length > before) return undefined;
-  const trimmed = Object.fromEntries(Object.entries(queue).map(([k, v]) => [k, (v as string).trim()]));
+  const trimmed = Object.fromEntries(
+    Object.entries(queue).map(([k, v]) => [k, Array.isArray(v) ? [...new Set(v.map((id: string) => id.trim()))] : (v as string).trim()]),
+  );
   return trimmed as unknown as OwnerQueueConfig;
 }
 
