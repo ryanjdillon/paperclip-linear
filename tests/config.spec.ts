@@ -106,3 +106,28 @@ describe("parseConfig", () => {
     });
   });
 });
+
+describe("ownerQueue.answerActorIds", () => {
+  const queue = { teamId: "t", assigneeLinearUserId: "u", paperclipUserId: "p" };
+
+  it("is optional, and an empty list counts as unset", () => {
+    const plain = parseConfig({ ...stored, ownerQueue: queue });
+    expect("config" in plain && plain.config.ownerQueue?.answerActorIds).toBeFalsy();
+    const empty = parseConfig({ ...stored, ownerQueue: { ...queue, answerActorIds: [] } });
+    expect("config" in empty && empty.config.ownerQueue?.answerActorIds).toBeFalsy();
+    expect(parseConfig({ ...stored, ownerQueue: { answerActorIds: [] } })).toEqual({ config: expect.not.objectContaining({ ownerQueue: expect.anything() }) });
+  });
+
+  it("keeps a list of ids, trimmed and without repeats", () => {
+    const result = parseConfig({ ...stored, ownerQueue: { ...queue, answerActorIds: [" relay-1 ", "relay-1", "relay-2"] } });
+    expect("config" in result && result.config.ownerQueue?.answerActorIds).toEqual(["relay-1", "relay-2"]);
+  });
+
+  it("refuses a value that is not a list of non-empty strings", () => {
+    for (const answerActorIds of ["relay-1", [""], [1]]) {
+      expect(parseConfig({ ...stored, ownerQueue: { ...queue, answerActorIds } })).toEqual({
+        problems: ["ownerQueue.answerActorIds must be a list of non-empty strings"],
+      });
+    }
+  });
+});
