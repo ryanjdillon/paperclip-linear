@@ -8,11 +8,11 @@ check: docs lint test audit
 docs:
     python3 scripts/check_docs.py
 
-# Typecheck the plugin.
+# Typecheck every package and plugin.
 lint:
     pnpm typecheck
 
-# Run the plugin's tests.
+# Run the tests of every package and plugin.
 test:
     pnpm test
 
@@ -20,6 +20,6 @@ test:
 audit:
     pnpm audit
 
-# Build the plugin into dist/.
+# Build every plugin into its dist/.
 build:
     pnpm build

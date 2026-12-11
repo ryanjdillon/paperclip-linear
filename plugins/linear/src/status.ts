@@ -2,6 +2,7 @@ import type { PluginContext, PluginEvent } from "@paperclipai/plugin-sdk";
 import type { LinearConfig } from "./config.js";
 import { sessionKey, taskKey, type SessionLink } from "./intake.js";
 import type { LinearApi } from "./linear/api.js";
+import { outboundKey as sharedOutboundKey, recordOnce } from "@ryanjdillon/paperclip-shared";
 
 /** Paperclip events the plugin reports back to Linear. */
 export const STATUS_EVENTS = [
@@ -27,7 +28,7 @@ const PR_URL = /https:\/\/(?:github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+|gitlab\.co
 
 /** Outbound write keys, recorded before the call so a repeat never writes twice. */
 export function outboundKey(key: string) {
-  return { scopeKind: "instance", stateKey: `linear-outbound:${key}` } as const;
+  return sharedOutboundKey("linear", key);
 }
 
 /** When the plugin last posted to a session; the reconcile job keeps quiet sessions alive. */
@@ -98,8 +99,7 @@ export async function handleStatusEvent(deps: StatusDeps, event: PluginEvent): P
     return "observed";
   }
   const key = outboundKey(plan.key ?? `${event.eventId}:${plan.kind}`);
-  if ((await ctx.state.get(key)) !== null) return "duplicate";
-  await ctx.state.set(key, { at: event.occurredAt, sessionId });
+  if (!(await recordOnce(ctx.state, key, { at: event.occurredAt, sessionId }))) return "duplicate";
   await plan.run(sessionId);
   return "reported";
 }

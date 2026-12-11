@@ -3,6 +3,7 @@ import { isImportedCommentBody } from "./comments.js";
 import type { LinearConfig } from "./config.js";
 import { ruleFor, type MirrorDeps } from "./mirror.js";
 import { ownerMirrorKey, recordRule, type MirrorRecord } from "./mirror-state.js";
+import { recordOnce } from "@ryanjdillon/paperclip-shared";
 import { outboundKey } from "./status.js";
 
 /**
@@ -102,8 +103,7 @@ export async function handleMirrorComment(deps: MirrorDeps, event: PluginEvent):
     return "observed";
   }
   const key = outboundKey(mirrorCommentOutbound(comment.id));
-  if ((await ctx.state.get(key)) !== null) return "duplicate";
-  await ctx.state.set(key, { at: event.occurredAt, linearIssueId: record.linearIssueId, kind });
+  if (!(await recordOnce(ctx.state, key, { at: event.occurredAt, linearIssueId: record.linearIssueId, kind }))) return "duplicate";
   const prefix = kind === "answer" ? OWNER_ANSWER_PREFIX : MIRROR_COMMENT_PREFIX;
   await linear.createComment(record.linearIssueId, `${prefix}\n\n${comment.body}`);
   return "posted";

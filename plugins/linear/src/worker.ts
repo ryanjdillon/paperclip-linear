@@ -16,7 +16,7 @@ import { handleMirrorComment } from "./mirror-comments.js";
 import { COMPANIES_KEY, RECONCILE_JOB, reconcileCompany } from "./reconcile.js";
 import { handleStatusEvent, STATUS_EVENTS } from "./status.js";
 import { checkDelivery, firstDelivery } from "./linear/webhook.js";
-import { SecretCache } from "./secret-cache.js";
+import { SecretCache } from "@ryanjdillon/paperclip-shared";
 
 export { organizationKey };
 

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { stableUuid } from "@ryanjdillon/paperclip-shared";
 import type { Issue } from "@paperclipai/plugin-sdk";
 import type { LinearConfig, OwnerQueueConfig } from "./config.js";
 import { ORIGIN_KIND } from "./intake.js";
@@ -13,11 +13,7 @@ import { labelIdFor, observe, ownerMirrorKey, type MirrorRecord } from "./mirror
 
 /** A Linear issue id for a mirrored issue, the same on every call (see `ownerIssueUuid`). */
 export function mirrorUuid(seed: string, companyId: string, paperclipIssueId: string): string {
-  const bytes = createHash("sha256").update(`${seed}:${companyId}:${paperclipIssueId}`).digest().subarray(0, 16);
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = bytes.toString("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  return stableUuid(seed, companyId, paperclipIssueId);
 }
 
 /**

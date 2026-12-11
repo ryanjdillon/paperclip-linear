@@ -1,0 +1,25 @@
+{
+  "name": "@ryanjdillon/paperclip-shared",
+  "version": "0.1.12",
+  "type": "module",
+  "private": true,
+  "description": "Code that more than one Paperclip plugin uses: webhook checks, plugin state, idempotency",
+  "license": "MIT",
+  "author": "ryanjdillon",
+  "repository": "github:ryanjdillon/paperclip-linear",
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run --config ./vitest.config.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.7.3",
+    "vitest": "^5.1.0"
+  }
+}

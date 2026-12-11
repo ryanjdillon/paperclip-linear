@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestHarness } from "@paperclipai/plugin-sdk/testing";
 import manifest from "../src/manifest.js";
 import { COMPANIES_KEY } from "../src/reconcile.js";
-import { MIN_REFRESH_INTERVAL_MS } from "../src/secret-cache.js";
+import { MIN_REFRESH_INTERVAL_MS } from "@ryanjdillon/paperclip-shared";
 import plugin, { handleLinearWebhook, organizationKey, webhookSecrets } from "../src/worker.js";
 
 const companyId = "company-1";
