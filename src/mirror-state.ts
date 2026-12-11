@@ -70,6 +70,11 @@ export function ownerIndexKey(companyId: string) {
   return { scopeKind: "instance", stateKey: `owner-mirror-open:${companyId}` } as const;
 }
 
+/** The warnings logged about an issue that a rule skips, so each is logged once. */
+export function mirrorWarnedKey(paperclipIssueId: string) {
+  return { scopeKind: "instance", stateKey: `mirror-warned:${paperclipIssueId}` } as const;
+}
+
 /** Log what observe mode would do. */
 export function observe(ctx: PluginContext, action: string, issue: Issue): "observed" {
   ctx.logger.info(`Observe mode: would ${action}`, { paperclipIssueId: issue.id, identifier: issue.identifier });

@@ -41,7 +41,14 @@ A second rule, the **team rule**, takes a Paperclip issue that:
 - is assigned to no one, person or agent;
 - has the label `linear:<TEAM>`, and `<TEAM>` is a key of `mirrorTeams` in
   the config. An issue with two such labels, or a key that is not in the
-  config, is logged and skipped.
+  config, does not match: it is not synced, and the plugin logs it once
+  (`mirror-warned:<issue id>`).
+
+A pending record whose team left `mirrorTeams` waits with no Linear call,
+and the plugin logs it once. The record stays, because an earlier create
+may have reached Linear; the next sync after the team is back checks it.
+Every sync in the reconcile job that calls Linear counts against the
+50-a-run limit: creates, checks of pending records, closes, and notes.
 
 Its Linear issue goes to that team, with no assignee and the team's
 configured label. When an ancestor of the issue, within 10 parents, came

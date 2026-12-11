@@ -132,8 +132,9 @@ Example:
 
 Creates, limits, and failures work as for owner items, and share the same
 50-a-run limit. The issues copy agent-written descriptions to Linear, as
-owner items do. An issue that names a team outside `mirrorTeams` is logged
-and skipped.
+owner items do. An issue that names a team outside `mirrorTeams`, or two
+teams, is skipped and logged once. If you take a team out of `mirrorTeams`,
+its issues that Linear has not confirmed wait until you put it back.
 
 ## Agents in Linear
 
