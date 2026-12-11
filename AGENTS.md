@@ -71,6 +71,7 @@ key `ryanjdillon.paperclip-linear`, and the plugin config shape.
 | Routing or what appears in Linear | `plugins/linear/docs/user/index.md` |
 | The version | the root, every package and plugin `package.json`, and each plugin manifest, in one commit |
 | Any doc added, moved, or removed | the `index.md` of its directory |
+| The Paperclip version | rebase or delete the patches in `patches/` (`docs/paperclip-patches.md`) |
 
 # SYSTEM.md
 

@@ -8,3 +8,4 @@ decision records of that plugin, for example
 | # | Decision |
 | --- | --- |
 | 0001 | [One repo for the owner's Paperclip plugins](0001-plugin-monorepo.md) |
+| 0002 | [Patch the prebuilt Paperclip image](0002-patch-prebuilt-paperclip-image.md) |
