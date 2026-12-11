@@ -5,6 +5,7 @@
 !tsconfig.base.json
 !packages/shared/
 !plugins/linear/
+!plugins/matrix/
 !patches/
 !scripts/apply-paperclip-patches.sh
 !scripts/verify-paperclip-patches.mjs
