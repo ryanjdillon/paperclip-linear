@@ -74,6 +74,25 @@ plugin does it for them (ADR 0009).
   person, issues that you created, and closed issues are not owner items. Later edits of the Paperclip title or
   description, and agents' Paperclip comments, do not go to Linear.
 
+## Issues that agents file in a team
+
+When `mirrorTeams` is set ([setup](setup.md#teams-for-agent-issues)), an
+agent can file an issue in a Linear team. It creates a Paperclip issue with
+the label `linear:<TEAM>`, for example `linear:BRY`, and leaves it
+unassigned (ADR 0010).
+
+- The Linear issue is in that team, with no assignee and the team's
+  configured label. Its title and description are as for owner items.
+- When the agent works under a task that came from Linear, the new issue is
+  a sub-issue of that task's Linear issue. You see the follow-up work under
+  the issue that asked for it.
+- Comment on the Linear issue to answer. Your comment goes to the Paperclip
+  issue and wakes the agent that created it, as for owner items. Comments by
+  other people are added without a wake.
+- Complete or cancel either side, and the other side closes.
+- A team that is not in `mirrorTeams` is refused: the plugin logs it, and no
+  Linear issue is made.
+
 ## Routing
 
 The plugin picks the Paperclip project and lead agent for an issue in this

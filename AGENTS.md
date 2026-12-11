@@ -37,8 +37,11 @@ See `docs/developer/design.md` and the decision records in
 ## Invariants
 
 - Linear owns which work exists and its fields; the plugin never creates a
-  Linear issue from Paperclip-only work. The one exception: issues that
-  agents assign to the owner, when `ownerQueue` is set (ADR 0009).
+  Linear issue from Paperclip-only work. The exceptions are the mirror
+  rules: issues that agents assign to the owner, when `ownerQueue` is set
+  (ADR 0009), and issues that agents label `linear:<TEAM>` for a team in
+  `mirrorTeams` (ADR 0010).
+- A mirror record keeps its rule, so an issue never gets two Linear issues.
 - Every write to Linear has an idempotency key recorded before the call.
 - The webhook handler answers within Linear's 5-second limit; slow work goes
   to a job.

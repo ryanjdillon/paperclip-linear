@@ -12,6 +12,7 @@ import {
   type OwnerLinearLink,
 } from "./mirror-state.js";
 import { ownerRule } from "./owner-rule.js";
+import { teamRule } from "./team-rule.js";
 import { moveIssue } from "./status.js";
 
 /**
@@ -57,6 +58,7 @@ export interface MirrorRule {
 export function mirrorRules(config: LinearConfig): MirrorRule[] {
   const rules: MirrorRule[] = [];
   if (config.ownerQueue) rules.push(ownerRule(config, config.ownerQueue));
+  if (config.mirrorTeams) rules.push(teamRule(config, config.mirrorTeams));
   return rules;
 }
 

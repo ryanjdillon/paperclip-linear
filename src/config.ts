@@ -31,6 +31,21 @@ export interface LinearConfig {
    * Absent means off, so a config without it behaves as before.
    */
   ownerQueue?: OwnerQueueConfig;
+  /**
+   * Linear teams that agents may file issues in with a `linear:<TEAM>`
+   * label (ADR 0010), by upper-case team key. Absent means off.
+   */
+  mirrorTeams?: Record<string, MirrorTeamConfig>;
+}
+
+/** One Linear team that agents may file issues in. */
+export interface MirrorTeamConfig {
+  /** The Linear team id. */
+  teamId: string;
+  /** A Linear label id to put on each issue; optional. */
+  labelId?: string;
+  /** A Linear label name, found in the team or the workspace; use it or labelId, not both. */
+  labelName?: string;
 }
 
 /** Where owner items go in Linear, and who the owner is on each side. */
@@ -98,6 +113,20 @@ export const configSchema = {
         labelName: { type: "string", title: "Linear label name for owner items (or labelId)" },
       },
     },
+    mirrorTeams: {
+      type: "object",
+      title: "Teams for agent issues",
+      description: "Team key (as in a linear:<TEAM> label) to the Linear team that agents may file issues in; leave empty to turn off",
+      additionalProperties: {
+        type: "object",
+        required: ["teamId"],
+        properties: {
+          teamId: { type: "string", title: "Linear team id" },
+          labelId: { type: "string", title: "Linear label id" },
+          labelName: { type: "string", title: "Linear label name (or labelId)" },
+        },
+      },
+    },
     routing: {
       type: "object",
       title: "Routing",
@@ -163,6 +192,7 @@ export function parseConfig(raw: Record<string, unknown>): { config: LinearConfi
     problems.push("paperclipUrl must be an http(s) URL");
   }
   const ownerQueue = parseOwnerQueue(raw.ownerQueue, problems);
+  const mirrorTeams = parseMirrorTeams(raw.mirrorTeams, problems);
   if (problems.length > 0) return { problems };
   return {
     config: {
@@ -176,6 +206,7 @@ export function parseConfig(raw: Record<string, unknown>): { config: LinearConfi
       closeOnDone: closeOnDone as boolean,
       ...(typeof paperclipUrl === "string" ? { paperclipUrl } : {}),
       ...(ownerQueue ? { ownerQueue } : {}),
+      ...(mirrorTeams ? { mirrorTeams } : {}),
     },
   };
 }
@@ -207,6 +238,52 @@ function parseOwnerQueue(value: unknown, problems: string[]): OwnerQueueConfig |
   if (problems.length > before) return undefined;
   const trimmed = Object.fromEntries(Object.entries(queue).map(([k, v]) => [k, (v as string).trim()]));
   return trimmed as unknown as OwnerQueueConfig;
+}
+
+const MIRROR_TEAM_KEYS = ["teamId", "labelId", "labelName"];
+
+/**
+ * Parse `mirrorTeams`. Keys are team keys, compared in upper case; a key
+ * is letters and digits, as Linear team keys are. An absent value or an
+ * empty object turns the team rule off.
+ */
+function parseMirrorTeams(value: unknown, problems: string[]): Record<string, MirrorTeamConfig> | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    problems.push("mirrorTeams must be an object");
+    return undefined;
+  }
+  const before = problems.length;
+  const teams: Record<string, MirrorTeamConfig> = {};
+  for (const [rawKey, team] of Object.entries(value as Record<string, unknown>)) {
+    const key = rawKey.trim().toUpperCase();
+    if (!/^[A-Z][A-Z0-9]*$/.test(key)) {
+      problems.push(`mirrorTeams key ${rawKey} must be letters and digits, starting with a letter`);
+      continue;
+    }
+    if (key in teams) {
+      problems.push(`mirrorTeams has ${key} more than once`);
+      continue;
+    }
+    if (typeof team !== "object" || team === null || Array.isArray(team)) {
+      problems.push(`mirrorTeams.${rawKey} must be an object`);
+      continue;
+    }
+    const fields = Object.fromEntries(Object.entries(team as Record<string, unknown>).filter(([, v]) => v !== undefined && v !== ""));
+    for (const field of Object.keys(fields)) {
+      if (!MIRROR_TEAM_KEYS.includes(field)) problems.push(`mirrorTeams.${rawKey}.${field} is not a known field`);
+      else if (typeof fields[field] !== "string" || (fields[field] as string).trim() === "") {
+        problems.push(`mirrorTeams.${rawKey}.${field} must be a non-empty string`);
+      }
+    }
+    if (fields.teamId === undefined) problems.push(`mirrorTeams.${rawKey}.teamId is required`);
+    if (fields.labelId !== undefined && fields.labelName !== undefined) problems.push(`mirrorTeams.${rawKey} needs labelId or labelName, not both`);
+    teams[key] = Object.fromEntries(
+      Object.entries(fields).map(([k, v]) => [k, typeof v === "string" ? v.trim() : v]),
+    ) as unknown as MirrorTeamConfig;
+  }
+  if (problems.length > before || Object.keys(teams).length === 0) return undefined;
+  return teams;
 }
 
 /** Instance state key mapping a Linear workspace to the Paperclip company configured for it. */

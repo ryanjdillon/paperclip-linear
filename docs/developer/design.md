@@ -103,6 +103,18 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
   is tried again. Without `ownerQueue`, issue deliveries are dropped before
   the secret resolve and the delivery record. When the issue goes back to an
   agent, the plugin comments once on the Linear issue and leaves it open.
+- **Mirror rules** (ADR 0010). The owner queue is one rule of a mirror
+  engine (`src/mirror.ts`). A rule picks issues and gives their Linear
+  team, assignee, label, and parent; the engine does the rest as above, for
+  every rule, with the same state keys. A record stores its rule and team; a
+  record without a rule is the owner rule's. The team rule
+  (`src/team-rule.ts`, off until `mirrorTeams` is set) takes an open,
+  unassigned agent issue with one `linear:<TEAM>` label whose key is in
+  `mirrorTeams`. It reads the label names that the host returns on the issue.
+  Under an ancestor from intake (`originKind` of the plugin, `originId` the
+  Linear issue) or an ancestor mirrored already, within 10 parents, the
+  Linear issue is a sub-issue. Without any rule, issue deliveries are
+  dropped before the secret resolve.
 - **Event handlers.** Turn Paperclip events into Linear activities and state
   moves (table in [user docs](../user/index.md#what-shows-up-in-linear)).
 - **Reconcile job.** Plugin events arrive at most once, so every 5 minutes the
@@ -200,7 +212,7 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
 | `outbound` | Idempotency keys of writes to Linear, recorded before the call |
 | `comment_link` | Linear comment to Paperclip comment |
 | `route` | Label and Linear project to Paperclip project and lead agent; state map |
-| `owner_mirror` | Owner item: Paperclip issue, Linear issue id chosen before the create, close and moved-away marks (plugin state today) |
+| `owner_mirror` | Mirrored issue: Paperclip issue, rule, team, Linear issue id chosen before the create, close and moved-away marks (plugin state today) |
 
 ## Echo suppression and idempotency
 

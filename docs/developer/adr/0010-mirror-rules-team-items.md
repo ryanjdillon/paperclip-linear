@@ -1,0 +1,86 @@
+# 0010. Mirror rules: agents file issues in a Linear team with a label
+
+- Status: Accepted
+- Date: 2026-12-11
+- Amends: [0001](0001-linear-is-source-of-truth.md), [0009](0009-owner-items-to-linear.md)
+
+## Context
+
+Agents find work that belongs in Linear, but they cannot write there. On
+2026-12-05 the Brygge crypto watch drafted three follow-up issues for the
+BRY team. The run had no Linear connection, so the owner filed them by hand
+(DIL-1134). The Chief of Staff's chat (DIL-1144) needs the same path for the
+work it creates.
+
+ADR 0009 already mirrors one kind of agent issue, owner items, with the
+plugin's app token. It has no duplicates, a per-run create limit, a backoff,
+and a close on either side. An agent tool that creates Linear issues
+(ADR 0004, ADR 0007) needs an agent credential and the runtime tools, which
+the runner cannot reach (DIL-1140, deferred).
+
+The owner chose, on 2026-12-11, an opt-in team label over "all descendants
+of a task from Linear". Mirroring every descendant would also put the
+team's internal sub-tasks, such as review rounds and hand-offs, on the
+owner's board.
+
+## Decision
+
+The owner queue becomes one **mirror rule** of an engine. A rule says which
+Paperclip issues get a Linear issue and where it goes: a team, an
+assignee, a label, and a parent. The first rule that matches wins. The
+engine does what ADR 0009 describes for every rule: the id chosen before the
+create, the create limit and backoff, the close on either side, and the
+comment import. A record keeps the rule that made it, so an issue never
+gets a second Linear issue from another rule.
+
+A second rule, the **team rule**, takes a Paperclip issue that:
+
+- is open and not hidden;
+- was created by an agent (`createdByAgentId` is set);
+- did not come from Linear through intake;
+- is assigned to no one, person or agent;
+- has the label `linear:<TEAM>`, and `<TEAM>` is a key of `mirrorTeams` in
+  the config. An issue with two such labels, or a key that is not in the
+  config, is logged and skipped.
+
+Its Linear issue goes to that team, with no assignee and the team's
+configured label. When an ancestor of the issue, within 10 parents, came
+from Linear (an intake task) or is mirrored already, the Linear issue is a
+sub-issue of that ancestor's Linear issue. The Linear id comes from another
+seed than the owner rule's.
+
+A comment by the owner (`ownerQueue.assigneeLinearUserId`) on a team
+item wakes the agent that created it, as on an owner item. Other people's
+comments are added without a wake. Without `ownerQueue`, no comment on a
+team item wakes an agent.
+
+The label is the agent's only step. It needs no Linear credential, and it
+works from the runner today.
+
+**Label names.** The plugin SDK types mark `labels` on `Issue` as optional.
+The host returns them, with names, from both `issues.get` and `issues.list`:
+Paperclip `v2026.1117.0`, `server/src/services/issues.ts`,
+`withIssueLabels`, which `getIssueByUuid` and the list query call. So the
+rule reads the label names on the issue and needs no label lookup. An issue
+without `labels` has no team label.
+
+## Alternatives considered
+
+- **An agent tool that creates Linear issues.** Needs an agent credential
+  and the runtime tools; the runner cannot reach them (DIL-1140).
+- **Every descendant of a task from Linear.** No step for the agent, but it
+  mirrors internal sub-tasks too.
+- **A label with no team.** Every issue would go to one team; the crypto
+  watch files in BRY, other watches in BUS.
+
+## Consequences
+
+- ADR 0001's exception grows: owner items, and issues that agents label for
+  a team in the allowlist.
+- An agent can put an issue on any allowed team's board. The allowlist is
+  the control; an agent cannot name a team outside it.
+- Edits of the Paperclip title or description after the create do not go to
+  Linear, as for owner items.
+- To be confirmed by a live run: that Linear takes a parent in another team
+  (for example a BRY issue under a BUS task). If it refuses, the create
+  fails and backs off like any failed create, and the log names the rule.
