@@ -3,6 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-09
 - Amends: [0001](0001-linear-is-source-of-truth.md)
+- Amended by: [0010](0010-mirror-rules-team-items.md) (the owner queue is one mirror rule)
 
 ## Context
 

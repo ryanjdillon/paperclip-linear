@@ -70,6 +70,7 @@ Then set the paperclip-linear configuration for the company:
 | `ownerQueue.assigneeLinearUserId` | Your Linear user id (required). Owner items are assigned to this user, and only comments by this user wake an agent |
 | `ownerQueue.paperclipUserId` | Your Paperclip user id (required). Only issues assigned to this user are owner items |
 | `ownerQueue.labelId`, `ownerQueue.labelName` | Optional label for owner items, by id or by name (a team label wins over a workspace label); give one, not both |
+| `mirrorTeams` | Optional. Linear teams that agents may file issues in with a `linear:<TEAM>` label ([below](#teams-for-agent-issues)). Leave it out, or empty, to keep this off |
 
 Saving the configuration records which company the Linear workspace belongs
 to. A delivery whose signature does not match, that is more than a minute
@@ -100,12 +101,39 @@ it only logs the owner items it would create. When you turn it on in `act`
 mode, the reconcile job creates the Linear issues of the open owner items,
 at most 50 in each 5-minute run. ADR 0009 has the details.
 
-If creates fail, the log shows "Could not create an owner item in Linear"
-with the Paperclip issue id. After 3 failures for one item, the plugin tries
+If creates fail, the log shows "Could not create a mirrored issue in Linear"
+with the rule and the Paperclip issue id. After 3 failures for one item, the plugin tries
 it only once a day. A wrong `teamId`, `assigneeLinearUserId`, or label is
 the usual cause: fix the config and save it. Saving starts the count again,
 so the next 5-minute run tries all pending items. Linear's rate limit does
 not count as a failure.
+
+### Teams for agent issues
+
+Agents can file an issue in a Linear team: they put the label
+`linear:<TEAM>` on a Paperclip issue that they create, and leave it
+unassigned. Only the teams in `mirrorTeams` take such issues (ADR 0010).
+Example:
+
+```json
+{
+  "mirrorTeams": {
+    "BRY": { "teamId": "<Linear team id of BRY>", "labelName": "agent" },
+    "BUS": { "teamId": "<Linear team id of BUS>" }
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| key | The team key in the label, letters and digits, compared in upper case |
+| `teamId` | The Linear team id (required) |
+| `labelId`, `labelName` | Optional label for the issues, by id or by name; give one, not both |
+
+Creates, limits, and failures work as for owner items, and share the same
+50-a-run limit. The issues copy agent-written descriptions to Linear, as
+owner items do. An issue that names a team outside `mirrorTeams` is logged
+and skipped.
 
 ## Agents in Linear
 
