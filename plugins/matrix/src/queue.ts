@@ -1,11 +1,11 @@
 import type { Issue, IssueComment } from "@paperclipai/plugin-sdk";
 import type { AskUserQuestionsAnswer, AskUserQuestionsInteraction, IssueThreadInteraction } from "@paperclipai/shared";
 import { recordOnce } from "@ryanjdillon/paperclip-shared";
-import { answerComment, answerCommentOnce, wakeAsker } from "./answers.js";
+import { answerComment, answerCommentOnce, ownerComment, wakeAsker } from "./answers.js";
 import { isAddressedToOwner, isOpen, isOwnerQuestion, ownerQuestionView } from "./cards.js";
 import type { CardKind, CardOption, QueueEvent } from "./hermes.js";
 import { addOpenCard, sendCardResolved, sendOnce, sendOwnerQuestionResolved, type RelayDeps, type SendOutcome } from "./relay.js";
-import { answerStepKey, queueKey, sentKey, type OutboundSubject } from "./state.js";
+import { answerStepKey, decisionIntentKey, queueKey, queueSeqKey, sentKey, type OutboundSubject } from "./state.js";
 
 /**
  * The decision queue of a lead room (DIL-1158). The owner gets one decision
@@ -57,8 +57,6 @@ export interface QueueState {
   decided: string[];
   /** The answers of a split card, by interaction id, until its last question. */
   partials: Record<string, AskUserQuestionsAnswer[]>;
-  /** The number of the last message sent for this queue; each message gets a new delivery id. */
-  seq: number;
 }
 
 /** The most answered ids kept. */
@@ -68,7 +66,7 @@ export const MAX_DECIDED = 500;
 export const MAX_CONTEXT = 300;
 
 export function emptyQueue(): QueueState {
-  return { mode: "idle", items: [], current: null, currentSent: false, runDecided: 0, decided: [], partials: {}, seq: 0 };
+  return { mode: "idle", items: [], current: null, currentSent: false, runDecided: 0, decided: [], partials: {} };
 }
 
 /** The queue leads of the config. */
@@ -246,8 +244,10 @@ export async function decisionView(deps: RelayDeps, item: QueueItem): Promise<Fo
   if (!question) return null;
   const setQuestion = interaction.payload.questionSet?.questions?.find((q) => q.id === question.id);
   const recommendedIds = new Set((setQuestion?.options ?? []).filter((o) => o.recommended).map((o) => o.id));
+  // A `freeText` option is the host's placeholder for own words, not a choice.
+  const choices = question.options.filter((o) => !o.freeText);
   const options = recommendedFirst(
-    question.options.map((o) => {
+    choices.map((o) => {
       const recommended = recommendedIds.has(o.id) || RECOMMENDED.test(o.label);
       const effect = oneLine(o.description, 200);
       return {
@@ -268,7 +268,9 @@ export async function decisionView(deps: RelayDeps, item: QueueItem): Promise<Fo
       context: oneLine([part, title, question.helpText].filter(Boolean).join(" ")),
       options,
       multi: question.selectionMode === "multi",
-      other: question.allowOther !== false || options.length === 0,
+      // As Paperclip's validator: own words only when the card allows them.
+      // A question with no choices takes own words, or it could not be answered.
+      other: question.allowOther === true || question.options.some((o) => o.freeText) || options.length === 0,
     },
   };
 }
@@ -357,10 +359,22 @@ export async function readQueue(deps: RelayDeps, lead: string): Promise<QueueSta
 
 // Sends ----------------------------------------------------------------------
 
+/**
+ * The number of the next message of a queue; each message gets a new
+ * delivery id from it. The number is saved before the send, under its own
+ * key, so a failure after a send never makes a later message reuse it.
+ */
+async function nextSeq(deps: RelayDeps, lead: string): Promise<number> {
+  const key = queueSeqKey(deps.companyId, lead);
+  const seq = (((await deps.ctx.state.get(key)) as number | null) ?? 0) + 1;
+  await deps.ctx.state.set(key, seq);
+  return seq;
+}
+
 async function sendQueueState(deps: RelayDeps, lead: string, state: QueueState, event: QueueEvent, decided = state.runDecided): Promise<SendOutcome> {
-  state.seq += 1;
+  const seq = await nextSeq(deps, lead);
   const active = state.mode === "active" && state.current !== null;
-  return sendOnce(deps, `queue-state:${lead}:${state.seq}`, {
+  return sendOnce(deps, `queue-state:${lead}:${seq}`, {
     type: "queue_state",
     lead,
     active,
@@ -409,9 +423,9 @@ async function sendCurrent(
       continue;
     }
     state.current = item.id;
-    state.seq += 1;
+    const seq = await nextSeq(deps, lead);
     const { view } = found;
-    const outcome = await sendOnce(deps, `decision:${lead}:${state.seq}`, {
+    const outcome = await sendOnce(deps, `decision:${lead}:${seq}`, {
       type: "card",
       lead,
       issueId: item.issueId,
@@ -438,7 +452,7 @@ async function sendCurrent(
       // The card is with the owner now: a tap on it is allowed, and the
       // reconcile job tells Hermes when it is resolved elsewhere.
       const subject: OutboundSubject = item.interactionId ? `card:${item.interactionId}` : `owner-question:${item.issueId}`;
-      await recordOnce(deps.ctx.state, sentKey(subject), { at: new Date(deps.now).toISOString(), deliveryId: `decision:${lead}:${state.seq}` });
+      await recordOnce(deps.ctx.state, sentKey(subject), { at: new Date(deps.now).toISOString(), deliveryId: `decision:${lead}:${seq}` });
       await addOpenCard(deps.ctx, deps.companyId, { issueId: item.issueId, interactionId: item.interactionId });
       if (opts.event) await sendQueueState(deps, lead, state, opts.event);
     }
@@ -576,7 +590,8 @@ export async function answerDecision(
   const lead = await leadOfDecision(deps, message.decisionId);
   if (!lead) return "not_current";
   return withQueue(deps, lead, async (state): Promise<DecisionOutcome> => {
-    if (state.current !== message.decisionId) return "not_current";
+    // A paused or idle room is chat: no answer counts, also not a tap.
+    if (state.mode !== "active" || state.current !== message.decisionId) return "not_current";
     const item = state.items.find((i) => i.id === message.decisionId);
     if (!item) return "not_current";
     const stepKey = answerStepKey(message.matrixEventId, "resolved");
@@ -585,7 +600,12 @@ export async function answerDecision(
     if (!applied) {
       found = await decisionView(deps, item);
       if (!found) {
-        await advance(deps, lead, state, [item.id], false);
+        // A card that this queue answered before a crash: finish its steps.
+        const interaction = item.interactionId
+          ? (await deps.ctx.issues.listInteractions(item.issueId, deps.companyId)).find((i) => i.id === item.interactionId)
+          : undefined;
+        const recovered = interaction ? await finishIntent(deps, interaction) : false;
+        await advance(deps, lead, state, [item.id], recovered);
         return "already_resolved";
       }
       const parsed = parseAnswer(found.view, message.choice, message.text);
@@ -606,7 +626,10 @@ export async function answerDecision(
     } else {
       const interaction = (await deps.ctx.issues.listInteractions(item.issueId, deps.companyId)).find((i) => i.id === item.interactionId);
       if (interaction) await sendCardResolved(deps, interaction);
-      if (item.interactionId) delete state.partials[item.interactionId];
+      if (item.interactionId) {
+        delete state.partials[item.interactionId];
+        await deps.ctx.state.delete(decisionIntentKey(item.interactionId));
+      }
     }
     const ids = state.items.filter((i) => matches(i, item.issueId, item.interactionId)).map((i) => i.id);
     await advance(deps, lead, state, ids.includes(item.id) ? ids : [...ids, item.id], applied.applied, [item.id]);
@@ -650,15 +673,19 @@ async function applyAnswer(
     return { comment: answerComment(label, parsed.text), resolved: label ?? parsed.text ?? "", applied: true };
   }
   const interaction = found.interaction!;
+  const intentKey = decisionIntentKey(interaction.id);
   if (interaction.kind === "request_confirmation") {
     const action = parsed.options[0].index === 1 ? "accept" : "reject";
+    const comment = answerComment(label, parsed.text);
+    await ctx.state.set(intentKey, { decisionId: item.id, issueId: item.issueId, comment, action } satisfies DecisionIntent);
     const result = await ctx.issues.respondInteraction(
       interaction.issueId,
       interaction.id,
       { action, actorUserId, ...(action === "reject" && parsed.text ? { reason: parsed.text } : {}) },
       companyId,
     );
-    return { comment: answerComment(label, parsed.text), resolved: label ?? "", applied: result.applied };
+    if (!result.applied) await ctx.state.delete(intentKey);
+    return { comment, resolved: label ?? "", applied: result.applied };
   }
   const ask = interaction as AskUserQuestionsInteraction;
   const answer: AskUserQuestionsAnswer = {
@@ -674,6 +701,48 @@ async function applyAnswer(
   }
   const answers = questions.map((q) => collected.find((a) => a.questionId === q.id)!);
   const comment = questions.length === 1 ? answerComment(label, parsed.text) : splitCardComment(ask, answers);
+  await ctx.state.set(intentKey, { decisionId: item.id, issueId: item.issueId, comment } satisfies DecisionIntent);
   const result = await ctx.issues.answerQuestions(interaction.issueId, interaction.id, { answers, summaryMarkdown: comment, actorUserId }, companyId);
+  if (!result.applied) await ctx.state.delete(intentKey);
   return { comment, resolved: comment, applied: result.applied };
+}
+
+/** The owner's answer to a card, saved before the card write (`decisionIntentKey`). */
+export interface DecisionIntent {
+  decisionId: string;
+  issueId: string;
+  comment: string;
+  /** A confirmation only. */
+  action?: "accept" | "reject";
+}
+
+/**
+ * Finish the steps of a card answer that a crash cut off: the card holds the
+ * answer of the saved intent, and the answer comment or `card_resolved` may
+ * be missing. Writes the `Owner answer:` comment once (not when the owner
+ * has it already), sends `card_resolved`, and deletes the intent. An intent
+ * whose card holds another answer is deleted with no write. Returns true when
+ * the card holds this intent's answer.
+ */
+export async function finishIntent(deps: RelayDeps, interaction: IssueThreadInteraction): Promise<boolean> {
+  const { ctx, companyId, config } = deps;
+  if (interaction.status === "pending") return false;
+  const key = decisionIntentKey(interaction.id);
+  const intent = (await ctx.state.get(key)) as DecisionIntent | null;
+  if (!intent) return false;
+  const ours =
+    interaction.resolvedByUserId === config.ownerUserId &&
+    (interaction.kind === "ask_user_questions"
+      ? interaction.status === "answered" && interaction.result?.summaryMarkdown === intent.comment
+      : interaction.kind === "request_confirmation" && interaction.status === (intent.action === "accept" ? "accepted" : "rejected"));
+  if (ours) {
+    const comments = await ctx.issues.listComments(interaction.issueId, companyId);
+    if (!comments.some((c) => c.authorUserId === config.ownerUserId && c.body === intent.comment)) {
+      await ownerComment(deps, interaction.issueId, intent.comment);
+    }
+    await sendCardResolved(deps, interaction);
+    ctx.logger.info("Finished a decision answer that a failure cut off", { interactionId: interaction.id, decisionId: intent.decisionId });
+  }
+  await ctx.state.delete(key);
+  return ours;
 }

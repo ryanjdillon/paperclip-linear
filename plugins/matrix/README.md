@@ -84,9 +84,12 @@ The design is in [ADR 0002](docs/adr/0002-decision-queue.md).
   parses it:
   - `^\s*\d+(\s*,\s*\d+)*\s*$` gives option numbers. More than one
     only for a multi-select question;
-  - other text is the owner's own words, when the question allows them
-    (`allowOther` is not false, an owner question, or a question without
-    options). A confirmation takes only `1` (accept) or `2` (reject);
+  - other text is the owner's own words, when the question allows them.
+    As in Paperclip's validator, a card question allows them when
+    `allowOther` is `true` or it has a `freeText` option. A `freeText`
+    option is the placeholder for own words, so it is not in the numbered
+    list. An owner question always allows own words. A confirmation takes
+    only `1` (accept) or `2` (reject);
   - an answer that does not fit is refused as `bad_answer`. Hermes says
     "Reply with an option number or your own words.", and the queue waits.
 - **Recording.** An answer is recorded as on the tap path: the card answer
@@ -118,11 +121,20 @@ The design is in [ADR 0002](docs/adr/0002-decision-queue.md).
 - "A queue that was never paused" is a queue in `idle` mode: a `pause`
   holds until the owner's next `decide`. After that, when the queue is empty,
   it is `idle` again and starts by itself.
-- A keycap tap on the decision card still works, also while paused. A tap
+- A keycap tap on the decision card still works while the queue is
+  active. While it is paused or idle, the room is chat: no answer counts,
+  also not a tap on the decision card (`not_current`). A tap
   on an older card (sent before the queue) answers that card on the tap
   path, and the queue drops its decision.
 - A decision that is resolved elsewhere (in Paperclip, in Linear, or by a
   tap) is dropped. When it is the current one, the next one goes.
+- Before the card write (`answerQuestions` or `respondInteraction`), the
+  plugin saves the answer as an intent. When the write works and a later
+  step fails, the next sync of the card (an event, a retry, or the
+  reconcile job) finds the card with this answer, writes the missing
+  `Owner answer:` comment once, and sends `card_resolved`.
+- On upgrade, the cards and owner questions that are open already go into
+  the queue and come again as decisions. This is expected.
 
 The queue is event driven: an issue or comment event, a finished run, or a
 message from Hermes changes it. There is no timer. The reconcile job sends
@@ -171,7 +183,8 @@ The plugin to Hermes:
   and `decisionId` for the room.
 
 Each queue message and each decision card has its own delivery id (a
-counter in the queue state), so `decide` can send the same decision again.
+counter that is saved before each send, so a number is never used again),
+so `decide` can send the same decision again.
 
 ### What the plugin answers (v1.1, and v1.3)
 
