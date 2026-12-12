@@ -237,6 +237,15 @@ Linear ──webhook──► plugin worker ──► Paperclip issues, wakeups
 - Paperclip writes made by the plugin have `actorType: plugin`, and the event
   handlers ignore them.
 - Every wakeup passes an idempotency key.
+- The worker calls `events.on` once for each Paperclip event type. The host
+  sends an event once for each `events.on` call of its type, and the SDK runs
+  every handler of the type for each send. Two calls for one type ran each
+  handler twice at the same time, and each agent comment showed twice in
+  Linear (DIL-1181).
+- `recordOnce` claims its key in the worker before it reads plugin state.
+  Plugin state has no compare-and-set, so without the claim, two runs of
+  one handler at the same time can both find no key and both write to
+  Linear. The reconcile job records its replays with `recordOnce` too.
 
 ## Modes
 

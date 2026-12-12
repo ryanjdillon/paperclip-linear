@@ -56,6 +56,14 @@ describe("agent comments on mirrored issues", () => {
     expect(linear.createdComments).toEqual([{ issueId: linearId, body: `${MIRROR_COMMENT_PREFIX}\n\nThe CA moved to ECDSA P-384.` }]);
   });
 
+  it("posts one comment when the host gives the same event twice at the same time (DIL-1181)", async () => {
+    const comment = await harness.ctx.issues.createComment("pc-1", "Plan research and filing complete.", companyId);
+    const e = commentEvent(comment.id, "agent");
+    const outcomes = await Promise.all([handleMirrorComment(deps, e), handleMirrorComment(deps, e)]);
+    expect(outcomes.sort()).toEqual(["duplicate", "posted"]);
+    expect(linear.createdComments).toHaveLength(1);
+  });
+
   it("does not send a comment that the import added, or a person's comment", async () => {
     const comment = await harness.ctx.issues.createComment("pc-1", "ryan commented in Linear", companyId);
     expect(await handleMirrorComment(deps, commentEvent(comment.id, "plugin"))).toBe("skipped");
