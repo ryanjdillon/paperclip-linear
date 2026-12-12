@@ -109,6 +109,20 @@ describe("status back to Linear", () => {
     expect(linear.teamQueries).toEqual([{ issue: "lin-issue-1", state: "st-review" }]);
   });
 
+  it("posts one activity when the host gives the same event twice at the same time (DIL-1181)", async () => {
+    const comment = await harness.ctx.issues.createComment(taskId, "Filed BRY issue PCL-384.", companyId);
+    const commented = event("issue.comment.created", { commentId: comment.id }, { entityId: taskId, entityType: "issue", actorType: "agent" });
+    const done = event("issue.updated", { status: "done" }, { entityId: taskId });
+    const outcomes = await Promise.all([
+      handleStatusEvent(deps, commented),
+      handleStatusEvent(deps, commented),
+      handleStatusEvent(deps, done),
+      handleStatusEvent(deps, done),
+    ]);
+    expect(outcomes.sort()).toEqual(["duplicate", "duplicate", "reported", "reported"]);
+    expect(linear.activities.map((a) => a.body).sort()).toEqual(["Filed BRY issue PCL-384.", "Finished in Paperclip."]);
+  });
+
   it("writes once per event, and nothing for unlinked tasks or in observe mode", async () => {
     const e = event("agent.run.failed", { issueId: taskId, error: "x" });
     expect(await handleStatusEvent(deps, e)).toBe("reported");

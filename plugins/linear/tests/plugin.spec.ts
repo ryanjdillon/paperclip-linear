@@ -4,7 +4,7 @@ import { createTestHarness } from "@paperclipai/plugin-sdk/testing";
 import manifest from "../src/manifest.js";
 import { COMPANIES_KEY } from "../src/reconcile.js";
 import { MIN_REFRESH_INTERVAL_MS } from "@ryanjdillon/paperclip-shared";
-import plugin, { handleLinearWebhook, organizationKey, webhookSecrets } from "../src/worker.js";
+import plugin, { eventHandlers, handleLinearWebhook, organizationKey, webhookSecrets } from "../src/worker.js";
 
 const companyId = "company-1";
 const orgId = "linear-org-1";
@@ -210,6 +210,28 @@ describe("Linear webhook handling", () => {
 
   it("ignores other endpoints", async () => {
     expect(await handleLinearWebhook(harness.ctx, { ...delivery({}), endpointKey: "other" }, now)).toBe("ignored_endpoint");
+  });
+});
+
+describe("event subscriptions", () => {
+  // The host sends an event once for each `events.on` call of its type, and
+  // the SDK runs every handler of the type for each send (DIL-1181).
+  it("subscribes once to each Paperclip event type", async () => {
+    const harness = createTestHarness({ manifest, config });
+    const on = vi.spyOn(harness.ctx.events, "on");
+    await plugin.definition.setup(harness.ctx);
+    const types = on.mock.calls.map(([eventType]) => eventType);
+    expect(types).toHaveLength(new Set(types).size);
+    expect(new Set(types)).toEqual(new Set(eventHandlers().keys()));
+  });
+
+  it("runs the status report and the mirror for one comment event, in that order", () => {
+    const names = (eventHandlers().get("issue.comment.created") ?? []).map((handler) => handler.name);
+    expect(names).toEqual(["handleStatusPaperclipEvent", "handleMirrorCommentEvent"]);
+    expect((eventHandlers().get("issue.updated") ?? []).map((handler) => handler.name)).toEqual([
+      "handleStatusPaperclipEvent",
+      "handleOwnerEvent",
+    ]);
   });
 });
 

@@ -3,6 +3,7 @@ import { organizationKey, type LinearConfig } from "./config.js";
 import { handleAgentSessionEvent, ORIGIN_KIND, sessionKey, taskKey, wakeLead, type SessionLink } from "./intake.js";
 import type { AppAgentSession, LinearApi } from "./linear/api.js";
 import { commentOutbound, doneOutbound, moveIssue, outboundKey, readActivity, recordActivity } from "./status.js";
+import { recordOnce } from "@ryanjdillon/paperclip-shared";
 
 export const RECONCILE_JOB = "reconcile";
 
@@ -114,13 +115,18 @@ export async function reconcileCompany(
         continue;
       }
 
+      // In act mode, record the outbound key with recordOnce before the post,
+      // so a replay and a live event for the same write do not both post.
+      const unsent = async (outbound: string) => {
+        const key = outboundKey(outbound);
+        if (!act) return (await ctx.state.get(key)) === null;
+        return recordOnce(ctx.state, key, { at: new Date(now).toISOString(), sessionId, replayed: true });
+      };
       const comments = await ctx.issues.listComments(task.id, companyId);
       for (const comment of comments) {
         if (comment.authorType !== "agent" || !comment.body) continue;
-        const key = outboundKey(commentOutbound(comment.id));
-        if ((await ctx.state.get(key)) !== null) continue;
+        if (!(await unsent(commentOutbound(comment.id)))) continue;
         if (act) {
-          await ctx.state.set(key, { at: new Date(now).toISOString(), sessionId, replayed: true });
           await linear.postActivity(sessionId, "response", comment.body);
           await recordActivity(ctx, sessionId, now, "response");
         }
@@ -128,10 +134,8 @@ export async function reconcileCompany(
       }
 
       if (task.status === "done") {
-        const key = outboundKey(doneOutbound(task.id));
-        if ((await ctx.state.get(key)) === null) {
+        if (await unsent(doneOutbound(task.id))) {
           if (act) {
-            await ctx.state.set(key, { at: new Date(now).toISOString(), sessionId, replayed: true });
             await linear.postActivity(sessionId, "response", "Finished in Paperclip.");
             await recordActivity(ctx, sessionId, now, "response");
             if (config.closeOnDone && config.states.done) await moveIssue(ctx, linear, link.linearIssueId, config.states.done);

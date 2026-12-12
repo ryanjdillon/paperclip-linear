@@ -230,6 +230,43 @@ export async function handleMirrorCommentEvent(context: PluginContext, event: Pl
   }
 }
 
+/** Report one Paperclip event on a linked task to its Linear agent session. */
+export async function handleStatusPaperclipEvent(context: PluginContext, event: PluginEvent, fetch: Fetch): Promise<void> {
+  const { eventType } = event;
+  try {
+    const parsed = parseConfig(await context.config.get(event.companyId));
+    if ("problems" in parsed) return;
+    const linear = await linearFor(context, event.companyId, parsed.config, fetch);
+    const outcome = await handleStatusEvent(
+      { ctx: context, linear, config: parsed.config, paperclipUrl: parsed.config.paperclipUrl },
+      event,
+    );
+    context.logger.info("Handled a Paperclip event for Linear", { eventType, outcome });
+  } catch (error) {
+    // Events arrive at most once; the reconcile job (DIL-868) repairs gaps.
+    context.logger.error("Failed to report a Paperclip event to Linear", { eventType, error: String(error) });
+  }
+}
+
+type EventHandler = (context: PluginContext, event: PluginEvent, fetch: Fetch) => Promise<void>;
+
+/**
+ * The handlers of each Paperclip event type the plugin subscribes to. The
+ * host sends an event once for each `events.on` call of its type, and the
+ * SDK runs every handler of the type for each send. Two calls for one type
+ * run each handler twice, at the same time (DIL-1181). So the worker calls
+ * `events.on` once for each type, and that one handler runs this list.
+ */
+export function eventHandlers(): Map<PluginEvent["eventType"], EventHandler[]> {
+  const handlers = new Map<PluginEvent["eventType"], EventHandler[]>();
+  const add = (eventType: PluginEvent["eventType"], handler: EventHandler) =>
+    handlers.set(eventType, [...(handlers.get(eventType) ?? []), handler]);
+  for (const eventType of STATUS_EVENTS) add(eventType, handleStatusPaperclipEvent);
+  for (const eventType of MIRROR_EVENTS) add(eventType, handleOwnerEvent);
+  add("issue.comment.created", handleMirrorCommentEvent);
+  return handlers;
+}
+
 const plugin = definePlugin({
   async setup(context) {
     ctx = context;
@@ -237,27 +274,12 @@ const plugin = definePlugin({
     context.jobs.register(RECONCILE_JOB, async () => {
       await runReconcile(context, Date.now(), hostFetch(context));
     });
-    for (const eventType of STATUS_EVENTS) {
+    for (const [eventType, handlers] of eventHandlers()) {
       context.events.on(eventType, async (event) => {
-        try {
-          const parsed = parseConfig(await context.config.get(event.companyId));
-          if ("problems" in parsed) return;
-          const linear = await linearFor(context, event.companyId, parsed.config, hostFetch(context));
-          const outcome = await handleStatusEvent(
-            { ctx: context, linear, config: parsed.config, paperclipUrl: parsed.config.paperclipUrl },
-            event,
-          );
-          context.logger.info("Handled a Paperclip event for Linear", { eventType, outcome });
-        } catch (error) {
-          // Events arrive at most once; the reconcile job (DIL-868) repairs gaps.
-          context.logger.error("Failed to report a Paperclip event to Linear", { eventType, error: String(error) });
-        }
+        // Each handler catches its own errors, so one failure does not stop the next.
+        for (const handler of handlers) await handler(context, event, hostFetch(context));
       });
     }
-    for (const eventType of MIRROR_EVENTS) {
-      context.events.on(eventType, (event) => handleOwnerEvent(context, event, hostFetch(context)));
-    }
-    context.events.on("issue.comment.created", (event) => handleMirrorCommentEvent(context, event, hostFetch(context)));
   },
 
   async onConfigChanged(newConfig, change) {
