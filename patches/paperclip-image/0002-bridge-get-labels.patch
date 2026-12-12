@@ -1,0 +1,22 @@
+Runner bridge: read-only GET /api/companies/:id/labels (DIL-1134)
+
+Target: ghcr.io/paperclipai/paperclip:2026.1117.0
+  @sha256:bdf38d10544dc6c831e16dc027f23ad586353ef3be1a1b2c6979e63b956aceb1
+Applies in /app to the esbuild runtime bundle that the image runs
+(node server/dist-runtime/index.mjs). SHA256SUMS pins the unpatched files.
+The host enforces this allowlist for requests that a sandboxed agent sends
+through the callback bridge. Agents need the read to find the id of a
+company label, such as linear:BRY. Label create stays denied.
+
+diff --git a/server/dist-runtime/chunk-QGXER55V.mjs b/server/dist-runtime/chunk-QGXER55V.mjs
+index 9a3367a..c935d9f 100644
+--- a/server/dist-runtime/chunk-QGXER55V.mjs
++++ b/server/dist-runtime/chunk-QGXER55V.mjs
+@@ -597,6 +597,7 @@ var DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST = [
+   { method: "GET", path: /^\/api\/companies\/[^/]+\/dashboard$/ },
+   { method: "GET", path: /^\/api\/companies\/[^/]+\/agents$/ },
+   { method: "GET", path: /^\/api\/companies\/[^/]+\/issues$/ },
++  { method: "GET", path: /^\/api\/companies\/[^/]+\/labels$/ },
+   { method: "GET", path: /^\/api\/companies\/[^/]+\/projects$/ },
+   { method: "GET", path: /^\/api\/companies\/[^/]+\/goals$/ },
+   { method: "GET", path: /^\/api\/companies\/[^/]+\/org$/ },

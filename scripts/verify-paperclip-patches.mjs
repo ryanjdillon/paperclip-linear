@@ -7,6 +7,8 @@
 // - The host service method answerQuestions (in buildHostServices, server.mjs)
 //   runs its checks in order, refuses bad calls before the service, replays
 //   a resolved card as applied:false, and passes the expected arguments.
+// - The runner callback bridge allows GET /api/companies/:id/labels, and
+//   still denies label create and label routes below it.
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import assert from "node:assert/strict";
@@ -153,5 +155,18 @@ for (const [label, setup, call, message] of [
   assert.ok(!log.includes("service.answerQuestions") && !log.some((e) => e.startsWith("activity:")));
 }
 
-console.log("paperclip patches: verified issues.answerQuestions");
+// Runner callback bridge: the host checks each relayed request against this
+// allowlist. The HTTP/2 bridge uses the same array.
+{
+  const bridgeFile = await findRuntimeFile("Route not allowed: ");
+  const { HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: routes } = await import(bridgeFile);
+  assert.ok(Array.isArray(routes), `${bridgeFile} does not export the bridge route allowlist`);
+  const allowed = (method, p) => routes.some((r) => r.method === method && r.path.test(p));
+  assert.ok(allowed("GET", "/api/companies/company-1/labels"), "the bridge does not allow GET labels");
+  assert.ok(!allowed("POST", "/api/companies/company-1/labels"), "the bridge allows label create");
+  assert.ok(!allowed("GET", "/api/companies/company-1/labels/x"), "the bridge allows a route below labels");
+  assert.ok(!allowed("DELETE", "/api/labels/label-1"), "the bridge allows label delete");
+}
+
+console.log("paperclip patches: verified issues.answerQuestions and the bridge labels route");
 process.exit(0);
