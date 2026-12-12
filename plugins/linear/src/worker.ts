@@ -276,8 +276,15 @@ const plugin = definePlugin({
     });
     for (const [eventType, handlers] of eventHandlers()) {
       context.events.on(eventType, async (event) => {
-        // Each handler catches its own errors, so one failure does not stop the next.
-        for (const handler of handlers) await handler(context, event, hostFetch(context));
+        // The SDK isolated handlers when each had its own subscription; keep
+        // that, so a handler that throws does not skip the ones after it.
+        for (const handler of handlers) {
+          try {
+            await handler(context, event, hostFetch(context));
+          } catch (error) {
+            context.logger.error("A Paperclip event handler failed", { eventType, handler: handler.name, error: String(error) });
+          }
+        }
       });
     }
   },
