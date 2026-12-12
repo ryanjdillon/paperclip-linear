@@ -50,6 +50,39 @@ describe("plugin state", () => {
     expect(store.values.get("k")).toBe(1);
   });
 
+  it("records a key once when two calls run at the same time", async () => {
+    const values = new Map<string, unknown>();
+    // The read answers after a delay with the value it saw first, as a host
+    // round trip does, so both calls read before either writes.
+    const store = {
+      get: async (key: InstanceStateKey) => {
+        const value = values.get(key.stateKey) ?? null;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return value;
+      },
+      set: async (key: InstanceStateKey, value: unknown) => void values.set(key.stateKey, value),
+    };
+    const results = await Promise.all([recordOnce(store, instanceKey("k"), 1), recordOnce(store, instanceKey("k"), 2)]);
+    expect(results).toEqual([true, false]);
+    expect(values.get("k")).toBe(1);
+    expect(await recordOnce(store, instanceKey("k"), 3)).toBe(false);
+  });
+
+  it("frees the claim after a failed write, so a later call can record", async () => {
+    const values = new Map<string, unknown>();
+    let fail = true;
+    const store = {
+      get: async (key: InstanceStateKey) => values.get(key.stateKey) ?? null,
+      set: async (key: InstanceStateKey, value: unknown) => {
+        if (fail) throw new Error("host down");
+        values.set(key.stateKey, value);
+      },
+    };
+    await expect(recordOnce(store, instanceKey("k"), 1)).rejects.toThrow("host down");
+    fail = false;
+    expect(await recordOnce(store, instanceKey("k"), 2)).toBe(true);
+  });
+
   it("records a delivery id under its prefix once", async () => {
     const store = memoryStore();
     expect(await recordDelivery(store, "matrix-txn", "t-1", 5)).toBe(true);
