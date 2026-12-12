@@ -55,8 +55,8 @@ funding call, or a report. Company agents cannot write to Linear, so the
 plugin does it for them (ADR 0009).
 
 - The Linear issue is in the configured team, assigned to you, with the
-  configured label. Its title starts with the Paperclip identifier, for
-  example `PCL-102: Approve the Q1 budget`. Its description is the Paperclip
+  configured label. Its title ends with the Paperclip identifier, for
+  example `Approve the Q1 budget [PCL-102]`. Its description is the Paperclip
   description and a link to the Paperclip issue.
 - Comment on the Linear issue to answer. Your comment goes to the Paperclip
   issue, and the agent that created the issue is woken. Your comment counts

@@ -72,6 +72,16 @@ export function mirrorRules(config: LinearConfig): MirrorRule[] {
   return rules;
 }
 
+/**
+ * The Linear title of a mirrored issue: the Paperclip title, then the
+ * Paperclip identifier in brackets, for example `Approve the budget [PCL-102]`.
+ * The id at the end keeps the title readable and lets a tool find the
+ * Paperclip issue (DIL-1164).
+ */
+export function mirrorTitle(issue: Pick<Issue, "title" | "identifier">): string {
+  return issue.identifier ? `${issue.title} [${issue.identifier}]` : issue.title;
+}
+
 /** The rule of a record, when the config still turns it on. */
 export function ruleFor(record: MirrorRecord, config: LinearConfig): MirrorRule | null {
   return mirrorRules(config).find((rule) => rule.name === recordRule(record)) ?? null;
@@ -274,7 +284,7 @@ async function createMirror(
     ref = await linear.createIssue({
       id: mirror.linearIssueId,
       teamId: target.teamId,
-      title: issue.identifier ? `${issue.identifier}: ${issue.title}` : issue.title,
+      title: mirrorTitle(issue),
       description: rule.description(issue, config.paperclipUrl),
       ...(target.assigneeId ? { assigneeId: target.assigneeId } : {}),
       ...(target.labelId ? { labelIds: [target.labelId] } : {}),

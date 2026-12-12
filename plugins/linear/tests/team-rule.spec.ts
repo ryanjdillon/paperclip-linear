@@ -118,7 +118,7 @@ describe("team rule", () => {
       {
         id: teamIssueUuid(companyId, "pc-1"),
         teamId: "team-bry",
-        title: "PCL-400: Add an ML-DSA hybrid host key",
+        title: "Add an ML-DSA hybrid host key [PCL-400]",
         description: "OpenSSH 10.1 supports it.\n\n---\n\nFrom Paperclip: [PCL-400](https://paperclip.example/issues/pc-1). A comment here goes to the Paperclip issue.",
         labelIds: ["label-workspace"],
       },

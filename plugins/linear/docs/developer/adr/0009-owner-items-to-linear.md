@@ -32,7 +32,7 @@ An owner item is a Paperclip issue that:
 
 For each owner item, the plugin creates one Linear issue in the configured
 team, assigned to the owner, with no delegate. The title is the Paperclip
-identifier and title (`PCL-102: …`). The description is the Paperclip
+title and identifier (`… [PCL-102]`; until 0.1.16, `PCL-102: …`). The description is the Paperclip
 description and a link back to the Paperclip issue. A configured label is
 added.
 
