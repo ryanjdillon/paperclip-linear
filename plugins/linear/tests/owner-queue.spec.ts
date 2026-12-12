@@ -143,7 +143,7 @@ describe("owner queue", () => {
       {
         id,
         teamId: "team-1",
-        title: "PCL-102: Approve the Q1 budget",
+        title: "Approve the Q1 budget [PCL-102]",
         description:
           "Pick option A or B.\n\n---\n\nFrom Paperclip: [PCL-102](https://paperclip.example/issues/pc-1). Your comment here goes to the Paperclip issue and wakes the agent that asked.",
         assigneeId: "lin-owner",
