@@ -1,6 +1,6 @@
 {
   "name": "@ryanjdillon/paperclip-plugins",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "type": "module",
   "private": true,
   "description": "Paperclip plugins by ryanjdillon, and the code they share",
