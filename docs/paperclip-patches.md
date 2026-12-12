@@ -21,6 +21,13 @@ Current patches:
   interactionId, { answers, summaryMarkdown?, actorUserId }, companyId)`,
   gated on `issue.interactions.respond`. A plugin can then answer an
   `ask_user_questions` card for the owner.
+- `0002-bridge-get-labels` (DIL-1134): the read-only route
+  `GET /api/companies/:id/labels` in the runner callback bridge allowlist
+  (`DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST`). The host checks each
+  request that a sandboxed agent sends through the bridge against this list.
+  Agents need the read to find the id of a team label such as `linear:BRY`.
+  Label create stays denied: the reconcile Job creates the labels. There is
+  no upstream patch for this change.
 
 ## How the build fails when a patch is stale
 
@@ -48,7 +55,7 @@ those ways and checks that the check fails.
 | Where | What it tests | Runs in |
 | --- | --- | --- |
 | `plugins/linear/tests/answer-questions.spec.ts` | Worker side only: the JSON-RPC request that `ctx.issues.answerQuestions` sends (method and params), and the SDK test harness (capability, member, kind, replay). The harness does not model the addressee policy. | `just check`, CI |
-| `scripts/verify-paperclip-patches.mjs` | Host side, in the patched image: the RPC handler is gated on `issue.interactions.respond` and passes its params on; the host service method, run with stubs for its database and services, runs its checks in order, refuses bad calls before the service, replays a resolved card as `applied: false`, and calls the service with the expected arguments. | The image build, CI |
+| `scripts/verify-paperclip-patches.mjs` | Bridge: the allowlist allows `GET` labels and denies label create, delete and the routes below labels. Host side, in the patched image: the RPC handler is gated on `issue.interactions.respond` and passes its params on; the host service method, run with stubs for its database and services, runs its checks in order, refuses bad calls before the service, replays a resolved card as `applied: false`, and calls the service with the expected arguments. | The image build, CI |
 | `patches/upstream/` tests | Host side against a real database: answer, delivery queued, member and viewer refusal, wrong kind and invalid answers, replay; and the RPC gate. | By hand only (below) |
 
 Nothing in CI tests the worker and the host together, or the addressee
@@ -89,13 +96,15 @@ the SDK pins.
    docker cp "$cid":/app/server/dist-runtime ./rt && docker rm "$cid"
    grep -l 'async respondInteraction(params)' rt/*.mjs        # host service
    grep -l 'function createHostClientHandlers(' rt/*.mjs      # host RPC handlers
+   grep -l 'Route not allowed: ' rt/*.mjs                     # bridge allowlist
    ```
 
 3. In a scratch git repo with those files at `server/dist-runtime/`, make
-   the edits that `patches/upstream/` shows, in the bundle's style. Run
+   the edits that `patches/upstream/` shows, in the bundle's style. For
+   `0002`, add the labels route after the `GET` issues route. Run
    `node --check` on each file.
-4. Write the `git diff` to `patches/paperclip-image/0001-*.patch` (keep the
-   header), and write `sha256sum server/dist-runtime/<file>` of the
+4. Write the `git diff` of each change to its `patches/paperclip-image/*.patch`
+   (keep the header), and write `sha256sum server/dist-runtime/<file>` of the
    unpatched files to `SHA256SUMS`. Check that the files are the same in
    each platform of the image index.
 5. For the SDK: `pnpm patch @paperclipai/plugin-sdk@<version>`, make the
