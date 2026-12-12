@@ -9,7 +9,7 @@ import { configSchema } from "./config.js";
 const manifest: PaperclipPluginManifestV1 = {
   id: "ryanjdillon.paperclip-matrix",
   apiVersion: 1,
-  version: "0.1.16",
+  version: "0.1.17",
   displayName: "Matrix owner chat",
   description: "Relays between Paperclip leads and the owner's Matrix rooms, through Hermes",
   author: "ryanjdillon",
