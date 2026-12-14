@@ -21,4 +21,4 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ryanjdillon/workflows/check-instructions@d5ac5616b002b89097752e2595473454941e843f # v1.6.0
+      - uses: ryanjdillon/workflows/check-instructions@1c0598c5a8675c5297c085ab4717a30ff7bbb9e8 # v1.7.0
