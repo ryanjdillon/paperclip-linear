@@ -1,0 +1,119 @@
+Agent routes: an agent key cannot change its own run settings (DIL-1213)
+
+Target: ghcr.io/paperclipai/paperclip:2026.1117.0
+  @sha256:bdf38d10544dc6c831e16dc027f23ad586353ef3be1a1b2c6979e63b956aceb1
+Applies in /app to the esbuild runtime bundle that the image runs
+(node server/dist-runtime/index.mjs), after patch 0001, which also
+changes server.mjs. SHA256SUMS pins the unpatched files.
+When an agent key edits its own record (PATCH /api/agents/:id or a
+configuration rollback): a change to a sandbox or permission key
+returns 403, a change of adapter or harness returns 403, and
+defaultEnvironmentId needs the agents:configure change grant.
+Source form and tests: patches/upstream/0003-agent-self-edit-keys.patch.
+
+diff --git a/server/dist-runtime/server.mjs b/server/dist-runtime/server.mjs
+index 6158186..16d636f 100644
+--- a/server/dist-runtime/server.mjs
++++ b/server/dist-runtime/server.mjs
+@@ -51722,6 +51722,49 @@ function agentRoutes(db, options = {}) {
+     "env",
+     "filesystemSandboxCommand"
+   ];
++  // ryanjdillon/paperclip-linear patch 0003 (DIL-1213): agent self-edit keys
++  const AGENT_PROTECTED_SANDBOX_KEYS = [
++    "engine",
++    "networkScope",
++    "networkAllowlist",
++    "filesystemScope",
++    "filesystemExtraPaths",
++    "dangerouslySkipPermissions",
++    "dangerouslyBypassApprovalsAndSandbox",
++    "dangerouslyBypassSandbox",
++    "permissionMode",
++    "acpPermissionMode",
++    "acpxPermissionMode",
++    "codexPermissionMode",
++    "opencodePermissionMode",
++    "nonInteractivePermissions",
++    "acpNonInteractivePermissions",
++    "alwaysApprove",
++    "sandbox"
++  ];
++  function sandboxComparisonBaseline(adapterType, config) {
++    const withDefaults = applyCreateDefaultsByAdapterType(adapterType, config);
++    return adapterType === "paperclip_runner" && agentHarnessType(adapterType, withDefaults) === "claude_local" ? normalizeClaudeRunnerOptions(withDefaults).config : withDefaults;
++  }
++  function sandboxSettingValue(value) {
++    return value === null || value === "" ? void 0 : value;
++  }
++  function assertNoAgentSandboxSettingMutation(req, existingConfig, nextConfig) {
++    if (req.actor.type !== "agent")
++      return;
++    const changedKeys = AGENT_PROTECTED_SANDBOX_KEYS.filter((key3) => !isDeepStrictEqual5(sandboxSettingValue(existingConfig[key3]), sandboxSettingValue(nextConfig[key3])));
++    if (changedKeys.length === 0)
++      return;
++    throw forbidden(`Only an operator can change sandbox and permission settings (${changedKeys.join(", ")}).`);
++  }
++  function assertNoAgentAdapterSwitch(req, existing, nextAdapterType, nextConfig) {
++    if (req.actor.type !== "agent" || req.actor.agentId !== existing.id)
++      return;
++    const existingConfig = asRecord7(existing.adapterConfig) ?? {};
++    if (nextAdapterType === existing.adapterType && agentHarnessType(existing.adapterType, existingConfig) === agentHarnessType(nextAdapterType, nextConfig))
++      return;
++    throw forbidden("Only an operator can change the adapter or harness of this agent.");
++  }
+   const LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS = {
+     ...INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS,
+     gemini_local: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+@@ -51758,6 +51801,19 @@ function agentRoutes(db, options = {}) {
+       return;
+     throw forbidden(`Agent keys cannot configure host-executed local adapter settings (${changedKeys.join(", ")}).`);
+   }
++  async function assertCanSetOwnDefaultEnvironment(req, targetAgent, setsDefaultEnvironment) {
++    if (req.actor.type !== "agent" || req.actor.agentId !== targetAgent.id || !setsDefaultEnvironment)
++      return;
++    const decision = await access2.decide({
++      actor: req.actor,
++      action: "agent_config:update",
++      resource: { type: "agent", companyId: targetAgent.companyId, agentId: targetAgent.id },
++      scope: { requiresChangeGrant: true }
++    });
++    if (decision.allowed)
++      return;
++    throw forbidden("Agent keys cannot configure their own run environment (defaultEnvironmentId) without the agents:configure grant.", authorizationDeniedDetails(decision));
++  }
+   function summarizeAgentUpdateDetails(patch) {
+     const changedTopLevelKeys = Object.keys(patch).sort();
+     const details = { changedTopLevelKeys };
+@@ -52980,6 +53036,12 @@ function agentRoutes(db, options = {}) {
+       throw forbidden("Only an operator can configure Runner homeMode.");
+     assertNoAgentLocalAdapterHostCommandMutation(req, rollbackAdapterType, rollbackAdapterConfig);
+     assertNoAgentProcessAdapterMutation(req, rollbackAdapterType, true);
++    if (req.actor.type === "agent" && req.actor.agentId === existing.id) {
++      assertNoAgentSandboxSettingMutation(req, sandboxComparisonBaseline(existing.adapterType, asRecord7(existing.adapterConfig) ?? {}), sandboxComparisonBaseline(rollbackAdapterType, rollbackAdapterConfig));
++    }
++    assertNoAgentAdapterSwitch(req, existing, rollbackAdapterType, rollbackAdapterConfig);
++    const rollbackEnvironmentId = typeof rollbackConfig.defaultEnvironmentId === "string" ? rollbackConfig.defaultEnvironmentId : null;
++    await assertCanSetOwnDefaultEnvironment(req, existing, rollbackEnvironmentId !== (existing.defaultEnvironmentId ?? null));
+     assertExternalInstructionsAdmin(req, existing);
+     assertExternalInstructionsAdmin(req, {
+       ...existing,
+@@ -54125,6 +54187,10 @@ function agentRoutes(db, options = {}) {
+       if (changingAdapterType || requestedAdapterConfig) {
+         assertNoAgentLocalAdapterHostCommandMutation(req, requestedAdapterType, changingAdapterType ? rawEffectiveAdapterConfig : requestedAdapterConfig ?? {}, false, rawEffectiveAdapterConfig);
+       }
++      if (req.actor.type === "agent" && req.actor.agentId === existing.id) {
++        assertNoAgentSandboxSettingMutation(req, sandboxComparisonBaseline(existing.adapterType, existingAdapterConfig), sandboxComparisonBaseline(requestedAdapterType, rawEffectiveAdapterConfig));
++      }
++      assertNoAgentAdapterSwitch(req, existing, requestedAdapterType, rawEffectiveAdapterConfig);
+       const existingRunnerProvider = existing.adapterType === "paperclip_runner" ? existingAdapterConfig.provider : void 0;
+       if (!changingAdapterType && requestedAdapterType === "paperclip_runner" && rawEffectiveAdapterConfig.provider !== existingRunnerProvider && (["openai_dot", "muse"].includes(String(rawEffectiveAdapterConfig.provider)) || ["openai_dot", "muse"].includes(String(existingRunnerProvider)))) {
+         await assertSelectableAdapterType(requestedAdapterType, rawEffectiveAdapterConfig, existing.companyId);
+@@ -54145,6 +54211,7 @@ function agentRoutes(db, options = {}) {
+         adapterConfig: patchData.adapterConfig
+       });
+     }
++    await assertCanSetOwnDefaultEnvironment(req, existing, hasOwn3(patchData, "defaultEnvironmentId"));
+     const nextAiConfig = patchData.adapterConfig ?? existing.adapterConfig;
+     if (existing.runtimeConfig.aiConnection && requestedRuntimeConfig && !requestedRuntimeConfig.aiConnection && !isAgentSetupDraft(existing)) {
+       const existingBinding = aiRuntimeConnectionBindingSchema.safeParse(existing.runtimeConfig.aiConnection).data;
