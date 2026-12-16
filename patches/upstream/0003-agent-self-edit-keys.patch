@@ -1,0 +1,562 @@
+From ad43f61782af876151765db635429c9c07bce45b Mon Sep 17 00:00:00 2001
+From: ryanjdillon <ryanjamesdillon@gmail.com>
+Date: Wed, 16 Dec 2026 05:16:57 +0100
+Subject: [PATCH] fix(agents): keep an agent key from changing its own run
+ settings
+
+Backport to v2026.1117.0 of upstream PR #23161 (sandbox and permission
+settings, adapter and harness switch) and of 66374ea3fe (the change
+grant for defaultEnvironmentId).
+
+When an agent key edits its own record through PATCH /api/agents/:id
+or a configuration rollback:
+
+- a change to a key in AGENT_PROTECTED_SANDBOX_KEYS returns 403. The
+  route compares the stored and the next value after create defaults,
+  and treats null and "" as unset;
+- a change of adapterType or of the runner harness returns 403;
+- defaultEnvironmentId needs the agents:configure change grant.
+
+Board users and other agents are not affected. The write fence of
+#23161 (expectedConfiguration) and its profile change grant fix are
+not in this backport.
+---
+ docs/api/agents.md                            |  29 ++
+ .../agent-permissions-routes.test.ts          | 340 ++++++++++++++++++
+ server/src/routes/agents.ts                   |  97 +++++
+ 3 files changed, 466 insertions(+)
+
+diff --git a/docs/api/agents.md b/docs/api/agents.md
+index e50ac47951..e0fc1e25c8 100644
+--- a/docs/api/agents.md
++++ b/docs/api/agents.md
+@@ -77,6 +77,30 @@ PATCH /api/agents/{agentId}
+ }
+ ```
+
++### Settings an agent cannot change on its own record
++
++An agent that sends `PATCH /api/agents/{agentId}` for its own record with its
++agent key gets `403` when the request:
++
++- Changes a sandbox or permission setting in `adapterConfig`: `engine`,
++  `networkScope`, `networkAllowlist`, `filesystemScope`,
++  `filesystemExtraPaths`, `dangerouslySkipPermissions`,
++  `dangerouslyBypassApprovalsAndSandbox`, `dangerouslyBypassSandbox`,
++  `permissionMode`, `acpPermissionMode`, `acpxPermissionMode`,
++  `codexPermissionMode`, `opencodePermissionMode`,
++  `nonInteractivePermissions`, `acpNonInteractivePermissions`,
++  `alwaysApprove` or `sandbox`. Removing one of these keys, for example with
++  `replaceAdapterConfig`, is also a change. Sending a key with its current
++  value, or `null` or `""` for a key that is not set, is not a change.
++- Changes `adapterType` or the runner harness.
++- Sets `defaultEnvironmentId`, also to its current value, and the agent has
++  no `agents:configure` grant on its own record.
++
++A board user can make these changes. A peer agent needs `agents:configure`.
++The same rules apply to configuration rollback (see
++[Config Revisions](#config-revisions)); there, `defaultEnvironmentId` needs
++the grant only when the revision has another environment.
++
+ ## Pause Agent
+
+ ```
+@@ -154,3 +178,8 @@ POST /api/agents/{agentId}/config-revisions/{revisionId}/rollback
+ ```
+
+ View and roll back agent configuration changes.
++
++An agent that rolls back its own record cannot change the sandbox and permission
++settings, the adapter or the runner harness, and needs the `agents:configure`
++grant to change its environment. See
++[Settings an agent cannot change on its own record](#settings-an-agent-cannot-change-on-its-own-record).
+diff --git a/server/src/__tests__/agent-permissions-routes.test.ts b/server/src/__tests__/agent-permissions-routes.test.ts
+index 555bc23ccd..9788809eb9 100644
+--- a/server/src/__tests__/agent-permissions-routes.test.ts
++++ b/server/src/__tests__/agent-permissions-routes.test.ts
+@@ -1179,6 +1179,346 @@ describe("agent permission routes", () => {
+     expect(mockAgentService.rollbackConfigRevision).toHaveBeenCalledOnce();
+   });
+
++  describe("agent sandbox and permission settings", () => {
++    const peerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
++    const revisionId = "33333333-3333-4333-8333-333333333333";
++    const localEnvironmentId = "44444444-4444-4444-8444-444444444444";
++    const agentActor = { type: "agent", agentId, companyId, source: "agent_key", runId: "run-1" };
++    const boardActor = { type: "board", userId: "board-user", source: "session", isInstanceAdmin: false, companyIds: [companyId] };
++
++    function useExisting(adapterConfig: Record<string, unknown>, adapterType = "claude_local", extra: Record<string, unknown> = {}) {
++      mockAgentService.getById.mockResolvedValue({ ...baseAgent, adapterType, adapterConfig, ...extra });
++    }
++
++    function denyChangeGrant() {
++      mockAccessService.decide.mockImplementation(async (input: { action?: string; scope?: { requiresChangeGrant?: boolean } }) => {
++        const allowed = !input.scope?.requiresChangeGrant;
++        return {
++          allowed,
++          action: input.action,
++          reason: allowed ? "allow_self" : "deny_no_grant",
++          explanation: allowed ? "Allowed by test self access" : "Missing test change grant",
++        };
++      });
++    }
++
++    function patchAgent(actor: Record<string, unknown>, body: Record<string, unknown>) {
++      const app = createApp(actor);
++      return requestApp(app, (baseUrl) => request(baseUrl).patch(`/api/agents/${agentId}`).send(body));
++    }
++
++    function rollbackAgent(actor: Record<string, unknown>) {
++      const app = createApp(actor);
++      return requestApp(app, (baseUrl) => request(baseUrl)
++        .post(`/api/agents/${agentId}/config-revisions/${revisionId}/rollback`));
++    }
++
++    it("blocks an agent from changing its own runner permission mode", async () => {
++      useExisting({ provider: "acpx", acpxAgent: "claude", acpxPermissionMode: "approve-reads" }, "paperclip_runner");
++      const res = await patchAgent(agentActor, { adapterConfig: { acpxPermissionMode: "approve-all" } });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(403);
++      expect(res.body.error).toContain("acpxPermissionMode");
++      expect(mockAgentService.update).not.toHaveBeenCalled();
++    });
++
++    it("allows a runner model change when the stored config predates the permission default", async () => {
++      useExisting({ provider: "codex", model: "gpt-5.4" }, "paperclip_runner");
++      mockAgentService.update.mockResolvedValue({ ...baseAgent, adapterType: "paperclip_runner" });
++      const res = await patchAgent(agentActor, { adapterConfig: { model: "gpt-5.5" } });
++
++      expect(res.status, JSON.stringify(res.body)).not.toBe(403);
++    });
++
++    it("allows a Claude runner model change when the stored config has a legacy permission mode", async () => {
++      useExisting({ provider: "acpx", acpxAgent: "claude", permissionMode: "approve-all" }, "paperclip_runner");
++      mockAgentService.update.mockResolvedValue({ ...baseAgent, adapterType: "paperclip_runner" });
++      const res = await patchAgent(agentActor, { adapterConfig: { model: "claude-sonnet-4-5" } });
++
++      expect(res.status, JSON.stringify(res.body)).not.toBe(403);
++    });
++
++    it.each([
++      ["engine", { engine: "cli" }, { engine: "acp" }],
++      ["networkScope", {}, { networkScope: "open" }],
++      ["networkAllowlist", {}, { networkAllowlist: ["example.com"] }],
++      ["filesystemScope", {}, { filesystemScope: "host" }],
++      ["filesystemExtraPaths", {}, { filesystemExtraPaths: ["/etc"] }],
++      ["dangerouslySkipPermissions", { dangerouslySkipPermissions: false }, { dangerouslySkipPermissions: true }],
++      ["dangerouslyBypassApprovalsAndSandbox", {}, { dangerouslyBypassApprovalsAndSandbox: true }],
++      ["permissionMode", { permissionMode: "default" }, { permissionMode: "bypassPermissions" }],
++      ["acpPermissionMode", {}, { acpPermissionMode: "approve-all" }],
++      ["codexPermissionMode", {}, { codexPermissionMode: "never" }],
++      ["sandbox", { sandbox: { enabled: true } }, { sandbox: { enabled: false } }],
++    ])("blocks an agent from changing its own %s", async (key, existingConfig, patch) => {
++      useExisting(existingConfig);
++      const res = await patchAgent(agentActor, { adapterConfig: patch });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(403);
++      expect(res.body.error).toContain("sandbox and permission settings");
++      expect(res.body.error).toContain(key);
++      expect(mockAgentService.update).not.toHaveBeenCalled();
++    });
++
++    it("blocks an agent from removing a sandbox key with replaceAdapterConfig", async () => {
++      useExisting({ model: "claude-sonnet-4-5", sandbox: { enabled: true } });
++      const res = await patchAgent(agentActor, {
++        adapterConfig: { model: "claude-sonnet-4-5" },
++        replaceAdapterConfig: true,
++      });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(403);
++      expect(res.body.error).toContain("sandbox and permission settings");
++      expect(mockAgentService.update).not.toHaveBeenCalled();
++    });
++
++    it("allows an agent to change only the model when the config has a sandbox", async () => {
++      useExisting({ model: "claude-sonnet-4-5", sandbox: { enabled: true }, networkScope: "none" });
++      const res = await patchAgent(agentActor, { adapterConfig: { model: "claude-opus-4-1" } });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(200);
++      expect(mockAgentService.update).toHaveBeenCalledOnce();
++    });
++
++    it("allows an agent to resend an unchanged sandbox value", async () => {
++      useExisting({ model: "claude-sonnet-4-5", sandbox: { enabled: true } });
++      const res = await patchAgent(agentActor, {
++        adapterConfig: { model: "claude-opus-4-1", sandbox: { enabled: true } },
++      });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(200);
++      expect(mockAgentService.update).toHaveBeenCalledOnce();
++    });
++
++    it("allows an agent to send a null sandbox key that is already unset", async () => {
++      useExisting({ model: "claude-sonnet-4-5" });
++      const res = await patchAgent(agentActor, { adapterConfig: { networkScope: null } });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(200);
++      expect(mockAgentService.update).toHaveBeenCalledOnce();
++    });
++
++    it("blocks an agent from changing the adapter type while a sandbox key is set", async () => {
++      useExisting({ networkScope: "none" });
++      const res = await patchAgent(agentActor, {
++        adapterType: "codex_local",
++        adapterConfig: { networkScope: "none" },
++      });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(403);
++      expect(res.body.error).toContain("sandbox and permission settings");
++      expect(mockAgentService.update).not.toHaveBeenCalled();
++    });
++
++    it("blocks an agent from changing the runner harness while a sandbox key is set", async () => {
++      useExisting({ provider: "acpx", acpxAgent: "claude", networkScope: "none" }, "paperclip_runner");
++      const res = await patchAgent(agentActor, { adapterConfig: { acpxAgent: "codex" } });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(403);
++      expect(res.body.error).toContain("adapter or harness");
++      expect(mockAgentService.update).not.toHaveBeenCalled();
++    });
++
++    it("lets a board user change a sandbox key", async () => {
++      useExisting({ model: "claude-sonnet-4-5" });
++      const res = await patchAgent(boardActor, { adapterConfig: { networkScope: "open", sandbox: { enabled: false } } });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(200);
++      expect(mockAgentService.update).toHaveBeenCalledOnce();
++    });
++
++    it("blocks an agent rollback into a revision without the current sandbox", async () => {
++      useExisting({ model: "claude-sonnet-4-5", networkScope: "deny" });
++      mockAgentService.getConfigRevision.mockResolvedValue({
++        id: revisionId,
++        afterConfig: { adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-4-5" }, runtimeConfig: {} },
++      });
++      mockAgentService.rollbackConfigRevision.mockResolvedValue({ ...baseAgent, adapterType: "claude_local" });
++      const res = await rollbackAgent(agentActor);
++
++      expect(res.status, JSON.stringify(res.body)).toBe(403);
++      expect(res.body.error).toContain("sandbox and permission settings");
++      expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
++    });
++
++    it("blocks an agent rollback into a revision with a permission setting", async () => {
++      useExisting({});
++      mockAgentService.getConfigRevision.mockResolvedValue({
++        id: revisionId,
++        afterConfig: { adapterType: "claude_local", adapterConfig: { dangerouslySkipPermissions: true }, runtimeConfig: {} },
++      });
++      const res = await rollbackAgent(agentActor);
++
++      expect(res.status, JSON.stringify(res.body)).toBe(403);
++      expect(res.body.error).toContain("sandbox and permission settings (dangerouslySkipPermissions)");
++      expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
++    });
++
++    it("blocks an agent rollback into a revision with another engine", async () => {
++      useExisting({ engine: "cli", dangerouslySkipPermissions: false });
++      mockAgentService.getConfigRevision.mockResolvedValue({
++        id: revisionId,
++        afterConfig: { adapterType: "claude_local", adapterConfig: { engine: "acp", dangerouslySkipPermissions: false }, runtimeConfig: {} },
++      });
++      mockAgentService.rollbackConfigRevision.mockResolvedValue({ ...baseAgent });
++      const res = await rollbackAgent(agentActor);
++
++      expect(res.status, JSON.stringify(res.body)).toBe(403);
++      expect(res.body.error).toContain("engine");
++      expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
++    });
++
++    it("lets a board user roll back into a revision without the current sandbox", async () => {
++      useExisting({ model: "claude-sonnet-4-5", networkScope: "deny" });
++      mockAgentService.getConfigRevision.mockResolvedValue({
++        id: revisionId,
++        afterConfig: { adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-4-5" }, runtimeConfig: {} },
++      });
++      mockAgentService.rollbackConfigRevision.mockResolvedValue({ ...baseAgent, adapterType: "claude_local" });
++      const res = await rollbackAgent(boardActor);
++
++      expect(res.status, JSON.stringify(res.body)).toBe(200);
++      expect(mockAgentService.rollbackConfigRevision).toHaveBeenCalledOnce();
++    });
++
++    it("blocks an agent from moving itself to another adapter with permissive defaults", async () => {
++      useExisting({ model: "claude-sonnet-4-5" });
++      const res = await patchAgent(agentActor, { adapterType: "codex_local", adapterConfig: {} });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(403);
++      expect(res.body.error).toContain("Only an operator");
++      expect(mockAgentService.update).not.toHaveBeenCalled();
++    });
++
++    it("blocks an agent from changing its runner provider when no sandbox key is stored", async () => {
++      useExisting({ provider: "codex", model: "gpt-5.4" }, "paperclip_runner");
++      const res = await patchAgent(agentActor, { adapterConfig: { provider: "acpx", acpxAgent: "claude" } });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(403);
++      expect(res.body.error).toContain("Only an operator");
++      expect(mockAgentService.update).not.toHaveBeenCalled();
++    });
++
++    it("blocks an agent rollback into a revision with another adapter", async () => {
++      useExisting({ model: "claude-sonnet-4-5" });
++      mockAgentService.getConfigRevision.mockResolvedValue({
++        id: revisionId,
++        afterConfig: { adapterType: "codex_local", adapterConfig: { model: "gpt-5.4" }, runtimeConfig: {} },
++      });
++      mockAgentService.rollbackConfigRevision.mockResolvedValue({ ...baseAgent, adapterType: "codex_local" });
++      const res = await rollbackAgent(agentActor);
++
++      expect(res.status, JSON.stringify(res.body)).toBe(403);
++      expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
++    });
++
++    it("allows an agent codex rollback to a revision saved before the bypass default", async () => {
++      useExisting({ model: "gpt-5.5", dangerouslyBypassApprovalsAndSandbox: true }, "codex_local");
++      mockAgentService.getConfigRevision.mockResolvedValue({
++        id: revisionId,
++        afterConfig: { adapterType: "codex_local", adapterConfig: { model: "gpt-5.4" }, runtimeConfig: {} },
++      });
++      mockAgentService.rollbackConfigRevision.mockResolvedValue({ ...baseAgent, adapterType: "codex_local" });
++      const res = await rollbackAgent(agentActor);
++
++      expect(res.status, JSON.stringify(res.body)).toBe(200);
++      expect(mockAgentService.rollbackConfigRevision).toHaveBeenCalledOnce();
++    });
++
++    it("leaves sandbox changes by a granted peer agent to the grant", async () => {
++      useExisting({ model: "claude-sonnet-4-5", networkScope: "deny" });
++      mockAgentService.update.mockResolvedValue({ ...baseAgent });
++      const res = await patchAgent({ ...agentActor, agentId: peerId }, { adapterConfig: { networkScope: "allowlist", networkAllowlist: ["example.com"] } });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(200);
++      expect(mockAgentService.update).toHaveBeenCalledOnce();
++    });
++
++    it.each([localEnvironmentId, null])("blocks an agent from setting its own defaultEnvironmentId to %s", async (environmentId) => {
++      mockEnvironmentService.getById.mockResolvedValue({ id: localEnvironmentId, companyId, driver: "local", config: {} });
++      useExisting({}, "claude_local", { defaultEnvironmentId: localEnvironmentId });
++      denyChangeGrant();
++      const res = await patchAgent(agentActor, { defaultEnvironmentId: environmentId });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(403);
++      expect(res.body.error).toContain("own run environment (defaultEnvironmentId)");
++      expect(mockAgentService.update).not.toHaveBeenCalled();
++    });
++
++    it("blocks an agent rollback into a revision with another environment", async () => {
++      mockEnvironmentService.getById.mockResolvedValue({ id: localEnvironmentId, companyId, driver: "local", config: {} });
++      useExisting({});
++      mockAgentService.getConfigRevision.mockResolvedValue({
++        id: revisionId,
++        afterConfig: { adapterType: "claude_local", adapterConfig: {}, runtimeConfig: {}, defaultEnvironmentId: localEnvironmentId },
++      });
++      denyChangeGrant();
++      const res = await rollbackAgent(agentActor);
++
++      expect(res.status, JSON.stringify(res.body)).toBe(403);
++      expect(res.body.error).toContain("own run environment (defaultEnvironmentId)");
++      expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
++    });
++
++    it("allows an agent rollback that keeps its environment without the grant", async () => {
++      useExisting({}, "claude_local", { defaultEnvironmentId: null });
++      mockAgentService.getConfigRevision.mockResolvedValue({
++        id: revisionId,
++        afterConfig: { adapterType: "claude_local", adapterConfig: {}, runtimeConfig: {} },
++      });
++      mockAgentService.rollbackConfigRevision.mockResolvedValue({ ...baseAgent });
++      denyChangeGrant();
++      const res = await rollbackAgent(agentActor);
++
++      expect(res.status, JSON.stringify(res.body)).toBe(200);
++      expect(mockAgentService.rollbackConfigRevision).toHaveBeenCalledOnce();
++    });
++
++    it("allows an agent to change its own model without the grant", async () => {
++      useExisting({});
++      denyChangeGrant();
++      const res = await patchAgent(agentActor, { adapterConfig: { model: "claude-sonnet-4-5" } });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(200);
++      expect(mockAgentService.update).toHaveBeenCalledOnce();
++    });
++
++    it("allows an agent with the change grant on itself to set its own defaultEnvironmentId", async () => {
++      mockEnvironmentService.getById.mockResolvedValue({ id: localEnvironmentId, companyId, driver: "local", config: {} });
++      useExisting({}, "claude_local", { defaultEnvironmentId: null });
++      const res = await patchAgent(agentActor, { defaultEnvironmentId: localEnvironmentId });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(200);
++      expect(mockAgentService.update).toHaveBeenCalledWith(
++        agentId,
++        expect.objectContaining({ defaultEnvironmentId: localEnvironmentId }),
++        expect.anything(),
++      );
++    });
++
++    it.each([
++      ["a granted peer agent", { ...agentActor, agentId: peerId }],
++      ["a board user", boardActor],
++    ] as const)("allows %s to set an agent's environment and permission settings", async (_label, actor) => {
++      mockEnvironmentService.getById.mockResolvedValue({ id: localEnvironmentId, companyId, driver: "local", config: {} });
++      useExisting({}, "claude_local", { defaultEnvironmentId: null });
++      const res = await patchAgent(actor, {
++        defaultEnvironmentId: localEnvironmentId,
++        adapterConfig: { dangerouslySkipPermissions: true, permissionMode: "bypassPermissions" },
++      });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(200);
++      expect(mockAgentService.update).toHaveBeenCalledWith(
++        agentId,
++        expect.objectContaining({
++          defaultEnvironmentId: localEnvironmentId,
++          adapterConfig: expect.objectContaining({ dangerouslySkipPermissions: true, permissionMode: "bypassPermissions" }),
++        }),
++        expect.anything(),
++      );
++    });
++  });
++
+   it("blocks agent-authenticated self-updates that set instructions bundle roots", async () => {
+     const app = await createApp({
+       type: "agent",
+diff --git a/server/src/routes/agents.ts b/server/src/routes/agents.ts
+index e95253f8cb..6293c03699 100644
+--- a/server/src/routes/agents.ts
++++ b/server/src/routes/agents.ts
+@@ -2682,6 +2682,65 @@ export function agentRoutes(
+     "filesystemSandboxCommand",
+   ] as const;
+
++  const AGENT_PROTECTED_SANDBOX_KEYS = [
++    "engine",
++    "networkScope",
++    "networkAllowlist",
++    "filesystemScope",
++    "filesystemExtraPaths",
++    "dangerouslySkipPermissions",
++    "dangerouslyBypassApprovalsAndSandbox",
++    "dangerouslyBypassSandbox",
++    "permissionMode",
++    "acpPermissionMode",
++    "acpxPermissionMode",
++    "codexPermissionMode",
++    "opencodePermissionMode",
++    "nonInteractivePermissions",
++    "acpNonInteractivePermissions",
++    "alwaysApprove",
++    "sandbox",
++  ] as const;
++
++  function sandboxComparisonBaseline(adapterType: string, config: Record<string, unknown>) {
++    const withDefaults = applyCreateDefaultsByAdapterType(adapterType, config);
++    return adapterType === "paperclip_runner" && agentHarnessType(adapterType, withDefaults) === "claude_local"
++      ? normalizeClaudeRunnerOptions(withDefaults).config
++      : withDefaults;
++  }
++
++  function sandboxSettingValue(value: unknown) {
++    return value === null || value === "" ? undefined : value;
++  }
++
++  function assertNoAgentSandboxSettingMutation(
++    req: Request,
++    existingConfig: Record<string, unknown>,
++    nextConfig: Record<string, unknown>,
++  ) {
++    if (req.actor.type !== "agent") return;
++    const changedKeys = AGENT_PROTECTED_SANDBOX_KEYS.filter((key) =>
++      !isDeepStrictEqual(sandboxSettingValue(existingConfig[key]), sandboxSettingValue(nextConfig[key])),
++    );
++    if (changedKeys.length === 0) return;
++    throw forbidden(`Only an operator can change sandbox and permission settings (${changedKeys.join(", ")}).`);
++  }
++
++  function assertNoAgentAdapterSwitch(
++    req: Request,
++    existing: { id: string; adapterType: string; adapterConfig: unknown },
++    nextAdapterType: string,
++    nextConfig: Record<string, unknown>,
++  ) {
++    if (req.actor.type !== "agent" || req.actor.agentId !== existing.id) return;
++    const existingConfig = asRecord(existing.adapterConfig) ?? {};
++    if (
++      nextAdapterType === existing.adapterType
++      && agentHarnessType(existing.adapterType, existingConfig) === agentHarnessType(nextAdapterType, nextConfig)
++    ) return;
++    throw forbidden("Only an operator can change the adapter or harness of this agent.");
++  }
++
+   const LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS: Record<string, readonly string[]> = {
+     ...INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS,
+     gemini_local: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+@@ -2732,6 +2791,25 @@ export function agentRoutes(
+     );
+   }
+
++  async function assertCanSetOwnDefaultEnvironment(
++    req: Request,
++    targetAgent: { id: string; companyId: string },
++    setsDefaultEnvironment: boolean,
++  ) {
++    if (req.actor.type !== "agent" || req.actor.agentId !== targetAgent.id || !setsDefaultEnvironment) return;
++    const decision = await access.decide({
++      actor: req.actor,
++      action: "agent_config:update",
++      resource: { type: "agent", companyId: targetAgent.companyId, agentId: targetAgent.id },
++      scope: { requiresChangeGrant: true },
++    });
++    if (decision.allowed) return;
++    throw forbidden(
++      "Agent keys cannot configure their own run environment (defaultEnvironmentId) without the agents:configure grant.",
++      authorizationDeniedDetails(decision),
++    );
++  }
++
+   function summarizeAgentUpdateDetails(patch: Record<string, unknown>) {
+     const changedTopLevelKeys = Object.keys(patch).sort();
+     const details: Record<string, unknown> = { changedTopLevelKeys };
+@@ -4341,6 +4419,16 @@ export function agentRoutes(
+       rollbackAdapterType,
+       true,
+     );
++    if (req.actor.type === "agent" && req.actor.agentId === existing.id) {
++      assertNoAgentSandboxSettingMutation(
++        req,
++        sandboxComparisonBaseline(existing.adapterType, asRecord(existing.adapterConfig) ?? {}),
++        sandboxComparisonBaseline(rollbackAdapterType, rollbackAdapterConfig),
++      );
++    }
++    assertNoAgentAdapterSwitch(req, existing, rollbackAdapterType, rollbackAdapterConfig);
++    const rollbackEnvironmentId = typeof rollbackConfig.defaultEnvironmentId === "string" ? rollbackConfig.defaultEnvironmentId : null;
++    await assertCanSetOwnDefaultEnvironment(req, existing, rollbackEnvironmentId !== (existing.defaultEnvironmentId ?? null));
+     assertExternalInstructionsAdmin(req, existing);
+     assertExternalInstructionsAdmin(req, {
+       ...existing,
+@@ -5696,6 +5784,14 @@ export function agentRoutes(
+           rawEffectiveAdapterConfig,
+         );
+       }
++      if (req.actor.type === "agent" && req.actor.agentId === existing.id) {
++        assertNoAgentSandboxSettingMutation(
++          req,
++          sandboxComparisonBaseline(existing.adapterType, existingAdapterConfig),
++          sandboxComparisonBaseline(requestedAdapterType, rawEffectiveAdapterConfig),
++        );
++      }
++      assertNoAgentAdapterSwitch(req, existing, requestedAdapterType, rawEffectiveAdapterConfig);
+       const existingRunnerProvider =
+         existing.adapterType === "paperclip_runner"
+           ? existingAdapterConfig.provider
+@@ -5740,6 +5836,7 @@ export function agentRoutes(
+         adapterConfig: patchData.adapterConfig,
+       });
+     }
++    await assertCanSetOwnDefaultEnvironment(req, existing, hasOwn(patchData, "defaultEnvironmentId"));
+     const nextAiConfig = (patchData.adapterConfig ?? existing.adapterConfig) as Record<string, unknown>;
+     if (existing.runtimeConfig.aiConnection && requestedRuntimeConfig && !requestedRuntimeConfig.aiConnection
+       && !isAgentSetupDraft(existing)) {
+--
+2.54.0
+
