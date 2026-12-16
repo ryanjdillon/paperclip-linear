@@ -196,7 +196,10 @@ for (const [label, setup, call, message] of [
   // agentRoutes outside the patch 0003 code, or imported by server.mjs.
   const patchHelpersEnd = server.indexOf("  const LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS = {", helpers.start);
   const unpatchedRoutes = server.slice(routes.start, helpers.start) + server.slice(patchHelpersEnd, envHelper.start) + server.slice(envHelper.end, routes.end);
-  const escape = (name) => name.replace(/[$]/g, "\\$&");
+  const escape = (name) => {
+    if (!/^[\w$]+$/.test(name)) throw new Error(`${name} is not a JavaScript identifier`);
+    return name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  };
   for (const name of [
     "asRecord7", "access2", "hasOwn3", "applyCreateDefaultsByAdapterType", "LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS",
     "isInheritableCredentialReference", "INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS",
@@ -295,6 +298,10 @@ ${rollbackChecks.text}
     },
   };`);
 
+  // The model leaves out the release's other agent checks, such as the
+  // host-command check (assertNoAgentLocalAdapterHostCommandMutation) and the
+  // homeMode check. A case that passes here proves only that the patch 0003
+  // checks allow it, not that the real route returns 200.
   function agentRoutesWith({ grant = false } = {}) {
     const decisions = [];
     const access = {
@@ -338,6 +345,9 @@ ${rollbackChecks.text}
     ["an empty env", existing, { adapterConfig: { env: {} } }, "command settings of this agent (env)"],
     ["args dropped by replaceAdapterConfig", existing, { adapterConfig: { model: "claude-sonnet-4-5", dangerouslySkipPermissions: false, env: existing.adapterConfig.env }, replaceAdapterConfig: true }, "command settings of this agent (args)"],
     ["extraArgs", existing, { adapterConfig: { extraArgs: ["--yolo"] } }, "command settings of this agent (extraArgs)"],
+    // The request replaces the whole env, so a credential reference sent
+    // alone over a stored env with other entries drops them.
+    ["only a credential reference over a mixed env", existing, { adapterConfig: { env: { ANTHROPIC_API_KEY: { type: "secret_ref", secretId: "secret-2" } } } }, "command settings of this agent (env)"],
     ["adapterType", plain, { adapterType: "codex_local", adapterConfig: { model: "gpt-5.4", dangerouslySkipPermissions: false } }, "adapter or harness"],
     ["the runner engine (acpx codex to codex)", legacyRunner, { adapterConfig: { model: "gpt-5.5" } }, "runner engine of this agent (provider, acpxAgent)"],
   ];
@@ -358,16 +368,20 @@ ${rollbackChecks.text}
       assert.equal(r.decisions.length, 0, `${who}: PATCH of ${label} asked for a grant`);
     }
   }
-  for (const [label, patch] of [
+  for (const [label, stored, patch] of [
     ["a non-protected adapterConfig key", { adapterConfig: { model: "claude-opus-4-1" } }],
     ["a protected key with its stored value", { adapterConfig: { dangerouslySkipPermissions: false } }],
     ["null for an unset protected key", { adapterConfig: { networkScope: null } }],
-    ["only a credential reference in env", { adapterConfig: { env: { FOO: "bar", ANTHROPIC_API_KEY: { type: "secret_ref", secretId: "secret-2" } } } }],
     ["defaultEnvironmentId with its stored value", { defaultEnvironmentId: null }],
     ["a profile field", { title: "Engineer" }],
-  ]) {
+  ].map(([label, patch]) => [label, existing, patch]).concat([
+    ["only a credential reference over an env of credential references", { ...plain, adapterConfig: { ...plain.adapterConfig, env: { ANTHROPIC_API_KEY: secretRef } } },
+      { adapterConfig: { env: { ANTHROPIC_API_KEY: { type: "secret_ref", secretId: "secret-2" } } } }],
+    ["the drop of an empty stored args list", { ...plain, adapterConfig: { ...plain.adapterConfig, args: [] } },
+      { adapterConfig: { model: "claude-sonnet-4-5", dangerouslySkipPermissions: false }, replaceAdapterConfig: true }],
+  ])) {
     const r = agentRoutesWith();
-    await assert.doesNotReject(r.patch(self, existing, patch), `self PATCH of ${label} is refused`);
+    await assert.doesNotReject(r.patch(self, stored, patch), `self PATCH of ${label} is refused`);
     assert.equal(r.decisions.length, 0, `self PATCH of ${label} asked for a grant`);
   }
 
