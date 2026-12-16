@@ -35,8 +35,8 @@ Current patches:
     `dangerouslySkipPermissions`, `permissionMode` or `networkScope`);
   - an add, change or removal of an `env` entry that is not a credential
     reference (the rule of `containsOnlyLocalAdapterCredentialRefs`), or a
-    change of `args` or `extraArgs`. A change to a credential reference
-    only is allowed;
+    change of `args` or `extraArgs`. An empty `args` or `extraArgs` list
+    counts as unset;
   - a change of `adapterType` or of the runner harness, and for
     `paperclip_runner` a change of the stored runner engine (`provider`,
     or `acpxAgent` for `acpx`), also when the harness does not change.
@@ -51,6 +51,13 @@ Current patches:
   upstream PR #23161 and of our fork commit `66374ea3fe`.
 
   Limits of the patch:
+  - An agent can change a credential reference in its own `env` only when
+    the stored `env` holds credential references and nothing else. The
+    request replaces the whole `env`. If the agent sends only the
+    reference, the other entries are dropped and the `env` check returns
+    403. If it sends the other entries too, the release's host-command check
+    returns 403. So to rotate a credential of an agent whose `env` also
+    holds other entries, an operator must make the change.
   - The comparisons apply the create defaults to both sides, as #23161
     does. For `codex_local`, a stored config without a bypass flag compares
     as `dangerouslyBypassApprovalsAndSandbox: true`, the default. So an
@@ -93,7 +100,7 @@ those ways and checks that the check fails.
 | Where | What it tests | Runs in |
 | --- | --- | --- |
 | `plugins/linear/tests/answer-questions.spec.ts` | Worker side only: the JSON-RPC request that `ctx.issues.answerQuestions` sends (method and params), and the SDK test harness (capability, member, kind, replay). The harness does not model the addressee policy. | `just check`, CI |
-| `scripts/verify-paperclip-patches.mjs` | Bridge: the allowlist allows `GET` labels and denies label create, delete and the routes below labels. Host side, in the patched image: the RPC handler is gated on `issue.interactions.respond` and passes its params on; the host service method, run with stubs for its database and services, runs its checks in order, refuses bad calls before the service, replays a resolved card as `applied: false`, and calls the service with the expected arguments. Agent routes: the patch 0003 helpers and their call sites in the PATCH and rollback routes, run with stubs for the services and the real harness, runner normaliser and error exports. The script checks that the names the helpers take from their scope are declared in `agentRoutes` or imported, that each call site is in its route before the write, and that the `defaultEnvironmentId` check is after the adapter block. A self edit returns 403 for: `defaultEnvironmentId` without the grant, `adapterConfig.dangerouslySkipPermissions`, a protected key that `replaceAdapterConfig` drops, an empty `env`, dropped `args`, `extraArgs`, `adapterType`, and the runner engine; the same for rollback. A board user and another agent can make these changes. A self edit of a key that is not protected, of a credential reference in `env`, or of `defaultEnvironmentId` to its stored value passes. The write fence holds a copy of the read configuration for an agent and is empty for a board user, both routes pass it to the write, and `rollbackConfigRevision` passes it to the save. | The image build, CI |
+| `scripts/verify-paperclip-patches.mjs` | Bridge: the allowlist allows `GET` labels and denies label create, delete and the routes below labels. Host side, in the patched image: the RPC handler is gated on `issue.interactions.respond` and passes its params on; the host service method, run with stubs for its database and services, runs its checks in order, refuses bad calls before the service, replays a resolved card as `applied: false`, and calls the service with the expected arguments. Agent routes: the patch 0003 helpers and their call sites in the PATCH and rollback routes, run with stubs for the services and the real harness, runner normaliser and error exports. The script checks that the names the helpers take from their scope are declared in `agentRoutes` or imported, that each call site is in its route before the write, and that the `defaultEnvironmentId` check is after the adapter block. A self edit returns 403 for: `defaultEnvironmentId` without the grant, `adapterConfig.dangerouslySkipPermissions`, a protected key that `replaceAdapterConfig` drops, an empty `env`, dropped `args`, `extraArgs`, `adapterType`, and the runner engine; the same for rollback. A credential reference sent alone over a stored `env` with other entries also returns 403. A board user and another agent can make these changes. These self edits pass the patch 0003 checks: a key that is not protected, a credential reference over an `env` of credential references only, the drop of an empty `args` list, and `defaultEnvironmentId` set to its stored value. The model leaves out the release's other agent checks (host-command, homeMode), so a passing case does not prove that the real route returns 200. The write fence holds a copy of the read configuration for an agent and is empty for a board user, both routes pass it to the write, and `rollbackConfigRevision` passes it to the save. | The image build, CI |
 | `patches/upstream/` tests | `0001`, host side against a real database: answer, delivery queued, member and viewer refusal, wrong kind and invalid answers, replay; and the RPC gate. `0003`, the agent routes with mocked services (`agent-permissions-routes.test.ts`): each protected key, `env`, `args` and `extraArgs`, credential references, `replaceAdapterConfig`, adapter, harness and runner engine switch, `defaultEnvironmentId` with and without the grant, rollback, board user and peer agent, the write fence options; and the write fence against a real database (`agent-write-fence.test.ts`): a stale update and a stale rollback return 409. | By hand only (below) |
 
 Nothing in CI tests the worker and the host together, or the addressee
