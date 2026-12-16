@@ -1,12 +1,12 @@
-From ad43f61782af876151765db635429c9c07bce45b Mon Sep 17 00:00:00 2001
+From e9667406abb66cf61617cea81d457d6a2ba06ecb Mon Sep 17 00:00:00 2001
 From: ryanjdillon <ryanjamesdillon@gmail.com>
-Date: Wed, 16 Dec 2026 05:16:57 +0100
+Date: Wed, 16 Dec 2026 05:36:55 +0100
 Subject: [PATCH] fix(agents): keep an agent key from changing its own run
  settings
 
 Backport to v2026.1117.0 of upstream PR #23161 (sandbox and permission
-settings, adapter and harness switch) and of 66374ea3fe (the change
-grant for defaultEnvironmentId).
+settings, adapter and harness switch, write fence) and of 66374ea3fe
+(the change grant for defaultEnvironmentId), with more checks.
 
 When an agent key edits its own record through PATCH /api/agents/:id
 or a configuration rollback:
@@ -14,23 +14,33 @@ or a configuration rollback:
 - a change to a key in AGENT_PROTECTED_SANDBOX_KEYS returns 403. The
   route compares the stored and the next value after create defaults,
   and treats null and "" as unset;
-- a change of adapterType or of the runner harness returns 403;
-- defaultEnvironmentId needs the agents:configure change grant.
+- an add, change or removal of an env entry that is not a credential
+  reference, or a change of args or extraArgs, returns 403;
+- a change of adapterType or of the runner harness returns 403, and
+  for paperclip_runner a change of the stored runner engine (provider,
+  or acpxAgent for acpx) returns 403;
+- a change of defaultEnvironmentId needs the agents:configure change
+  grant.
 
-Board users and other agents are not affected. The write fence of
-#23161 (expectedConfiguration) and its profile change grant fix are
-not in this backport.
+A PATCH or rollback from any agent sends the read configuration as
+expectedConfiguration, so the save returns 409 when the row changed
+after the read. Board users are not affected; other agents get only
+the write fence. The profile change grant fix of #23161 is not in this
+backport.
 ---
- docs/api/agents.md                            |  29 ++
- .../agent-permissions-routes.test.ts          | 340 ++++++++++++++++++
- server/src/routes/agents.ts                   |  97 +++++
- 3 files changed, 466 insertions(+)
+ docs/api/agents.md                            |  38 ++
+ .../agent-permissions-routes.test.ts          | 532 ++++++++++++++++++
+ .../src/__tests__/agent-write-fence.test.ts   |  89 +++
+ server/src/routes/agents.ts                   | 178 +++++-
+ server/src/services/agents.ts                 |   3 +
+ 5 files changed, 839 insertions(+), 1 deletion(-)
+ create mode 100644 server/src/__tests__/agent-write-fence.test.ts
 
 diff --git a/docs/api/agents.md b/docs/api/agents.md
-index e50ac47951..e0fc1e25c8 100644
+index e50ac47951..a5351e653a 100644
 --- a/docs/api/agents.md
 +++ b/docs/api/agents.md
-@@ -77,6 +77,30 @@ PATCH /api/agents/{agentId}
+@@ -77,6 +77,39 @@ PATCH /api/agents/{agentId}
  }
  ```
 
@@ -49,32 +59,41 @@ index e50ac47951..e0fc1e25c8 100644
 +  `alwaysApprove` or `sandbox`. Removing one of these keys, for example with
 +  `replaceAdapterConfig`, is also a change. Sending a key with its current
 +  value, or `null` or `""` for a key that is not set, is not a change.
-+- Changes `adapterType` or the runner harness.
-+- Sets `defaultEnvironmentId`, also to its current value, and the agent has
-+  no `agents:configure` grant on its own record.
++- Adds, changes or removes an `adapterConfig.env` entry that is not a
++  credential reference, or changes `adapterConfig.args` or
++  `adapterConfig.extraArgs`. A change to a credential reference (a
++  `secret_ref` or `user_secret_ref` for a credential key of the harness) is
++  allowed.
++- Changes `adapterType` or the runner harness, or, for `paperclip_runner`,
++  the runner engine (`provider`, or `acpxAgent` for `acpx`).
++- Changes `defaultEnvironmentId`, and the agent has no `agents:configure`
++  grant on its own record.
 +
 +A board user can make these changes. A peer agent needs `agents:configure`.
 +The same rules apply to configuration rollback (see
-+[Config Revisions](#config-revisions)); there, `defaultEnvironmentId` needs
-+the grant only when the revision has another environment.
++[Config Revisions](#config-revisions)).
++
++When an agent sends a PATCH or a rollback, the server returns `409` if the
++target agent's configuration changed after the server read it. Read the agent
++again, then send the request again.
 +
  ## Pause Agent
 
  ```
-@@ -154,3 +178,8 @@ POST /api/agents/{agentId}/config-revisions/{revisionId}/rollback
+@@ -154,3 +187,8 @@ POST /api/agents/{agentId}/config-revisions/{revisionId}/rollback
  ```
 
  View and roll back agent configuration changes.
 +
 +An agent that rolls back its own record cannot change the sandbox and permission
-+settings, the adapter or the runner harness, and needs the `agents:configure`
-+grant to change its environment. See
++settings, the command settings, the adapter, the runner harness or the runner
++engine, and needs the `agents:configure` grant to change its environment. See
 +[Settings an agent cannot change on its own record](#settings-an-agent-cannot-change-on-its-own-record).
 diff --git a/server/src/__tests__/agent-permissions-routes.test.ts b/server/src/__tests__/agent-permissions-routes.test.ts
-index 555bc23ccd..9788809eb9 100644
+index 555bc23ccd..ec281e043b 100644
 --- a/server/src/__tests__/agent-permissions-routes.test.ts
 +++ b/server/src/__tests__/agent-permissions-routes.test.ts
-@@ -1179,6 +1179,346 @@ describe("agent permission routes", () => {
+@@ -1179,6 +1179,538 @@ describe("agent permission routes", () => {
      expect(mockAgentService.rollbackConfigRevision).toHaveBeenCalledOnce();
    });
 
@@ -82,6 +101,7 @@ index 555bc23ccd..9788809eb9 100644
 +    const peerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 +    const revisionId = "33333333-3333-4333-8333-333333333333";
 +    const localEnvironmentId = "44444444-4444-4444-8444-444444444444";
++    const otherEnvironmentId = "55555555-5555-4555-8555-555555555555";
 +    const agentActor = { type: "agent", agentId, companyId, source: "agent_key", runId: "run-1" };
 +    const boardActor = { type: "board", userId: "board-user", source: "session", isInstanceAdmin: false, companyIds: [companyId] };
 +
@@ -280,6 +300,187 @@ index 555bc23ccd..9788809eb9 100644
 +      expect(mockAgentService.rollbackConfigRevision).toHaveBeenCalledOnce();
 +    });
 +
++    describe("command settings", () => {
++      const secretRef = { type: "secret_ref", secretId: "66666666-6666-4666-8666-666666666666" };
++      const otherSecretRef = { type: "secret_ref", secretId: "77777777-7777-4777-8777-777777777777" };
++
++      it.each([
++        ["an empty env removes an entry", { env: { FOO: "bar" } }, { env: {} }, "env"],
++        ["replaceAdapterConfig drops env", { model: "claude-sonnet-4-5", env: { FOO: "bar" } }, { model: "claude-sonnet-4-5" }, "env"],
++        ["replaceAdapterConfig drops args", { model: "claude-sonnet-4-5", args: ["--safe"] }, { model: "claude-sonnet-4-5" }, "args"],
++        ["replaceAdapterConfig drops extraArgs", { model: "claude-sonnet-4-5", extraArgs: ["--safe"] }, { model: "claude-sonnet-4-5" }, "extraArgs"],
++      ])("blocks an agent when %s", async (_label, existingConfig, adapterConfig, key) => {
++        useExisting(existingConfig);
++        const res = await patchAgent(agentActor, { adapterConfig, replaceAdapterConfig: true });
++
++        expect(res.status, JSON.stringify(res.body)).toBe(403);
++        expect(res.body.error).toContain(`command settings of this agent (${key})`);
++        expect(mockAgentService.update).not.toHaveBeenCalled();
++      });
++
++      it("blocks an agent that sends an empty env over a stored entry", async () => {
++        useExisting({ env: { FOO: "bar" } });
++        const res = await patchAgent(agentActor, { adapterConfig: { env: {} } });
++
++        expect(res.status, JSON.stringify(res.body)).toBe(403);
++        expect(res.body.error).toContain("command settings of this agent (env)");
++        expect(mockAgentService.update).not.toHaveBeenCalled();
++      });
++
++      it.each([
++        ["env", { model: "claude-sonnet-4-5", env: { FOO: "bar" } }],
++        ["args", { model: "claude-sonnet-4-5", args: ["--safe"] }],
++      ])("blocks an agent rollback into a revision without %s", async (key, stored) => {
++        useExisting(stored);
++        mockAgentService.getConfigRevision.mockResolvedValue({
++          id: revisionId,
++          afterConfig: { adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-4-5" }, runtimeConfig: {} },
++        });
++        const res = await rollbackAgent(agentActor);
++
++        expect(res.status, JSON.stringify(res.body)).toBe(403);
++        expect(res.body.error).toContain(`command settings of this agent (${key})`);
++        expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
++      });
++
++      it("allows an agent to change only a credential reference in env", async () => {
++        useExisting({ model: "claude-sonnet-4-5", env: { ANTHROPIC_API_KEY: secretRef } });
++        const res = await patchAgent(agentActor, { adapterConfig: { env: { ANTHROPIC_API_KEY: otherSecretRef } } });
++
++        expect(res.status, JSON.stringify(res.body)).toBe(200);
++        expect(mockAgentService.update).toHaveBeenCalledOnce();
++      });
++
++      it("allows an agent to add a credential reference to env", async () => {
++        useExisting({ model: "claude-sonnet-4-5" });
++        const res = await patchAgent(agentActor, { adapterConfig: { env: { ANTHROPIC_API_KEY: secretRef } } });
++
++        expect(res.status, JSON.stringify(res.body)).toBe(200);
++        expect(mockAgentService.update).toHaveBeenCalledOnce();
++      });
++
++      it("lets a board user remove env and args", async () => {
++        useExisting({ model: "claude-sonnet-4-5", env: { FOO: "bar" }, args: ["--safe"] });
++        const res = await patchAgent(boardActor, { adapterConfig: { model: "claude-sonnet-4-5" }, replaceAdapterConfig: true });
++
++        expect(res.status, JSON.stringify(res.body)).toBe(200);
++        expect(mockAgentService.update).toHaveBeenCalledOnce();
++      });
++    });
++
++    it("blocks an agent from moving a stored acpx codex engine to native codex", async () => {
++      useExisting({ provider: "acpx", acpxAgent: "codex", model: "gpt-5.4" }, "paperclip_runner");
++      const res = await patchAgent(agentActor, { adapterConfig: { model: "gpt-5.5" } });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(403);
++      expect(res.body.error).toContain("runner engine of this agent (provider, acpxAgent)");
++      expect(mockAgentService.update).not.toHaveBeenCalled();
++    });
++
++    it("stores native codex when an agent asks for acpx codex", async () => {
++      useExisting({ provider: "codex", model: "gpt-5.4" }, "paperclip_runner");
++      mockAgentService.update.mockResolvedValue({ ...baseAgent, adapterType: "paperclip_runner" });
++      const res = await patchAgent(agentActor, { adapterConfig: { provider: "acpx", acpxAgent: "codex" } });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(200);
++      const stored = mockAgentService.update.mock.calls[0][1].adapterConfig;
++      expect(stored.provider).toBe("codex");
++      expect(stored.acpxAgent).toBeUndefined();
++    });
++
++    it("blocks an agent rollback that moves a stored acpx codex engine to native codex", async () => {
++      useExisting({ provider: "acpx", acpxAgent: "codex", model: "gpt-5.4" }, "paperclip_runner");
++      mockAgentService.getConfigRevision.mockResolvedValue({
++        id: revisionId,
++        afterConfig: { adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-5.4" }, runtimeConfig: {} },
++      });
++      const res = await rollbackAgent(agentActor);
++
++      expect(res.status, JSON.stringify(res.body)).toBe(403);
++      expect(res.body.error).toContain("runner engine of this agent");
++      expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
++    });
++
++    it("allows a runner model change when the stored config has no provider", async () => {
++      useExisting({ model: "gpt-5.4" }, "paperclip_runner");
++      mockAgentService.update.mockResolvedValue({ ...baseAgent, adapterType: "paperclip_runner" });
++      const res = await patchAgent(agentActor, { adapterConfig: { model: "gpt-5.5" } });
++
++      expect(res.status, JSON.stringify(res.body)).not.toBe(403);
++    });
++
++    describe("write fence", () => {
++      const storedConfig = { model: "claude-sonnet-4-5", networkScope: "none" };
++
++      function expectedSnapshot() {
++        return {
++          adapterType: "claude_local",
++          adapterConfig: storedConfig,
++          runtimeConfig: baseAgent.runtimeConfig,
++          defaultEnvironmentId: undefined,
++        };
++      }
++
++      it("sends the read configuration with an agent PATCH", async () => {
++        useExisting(storedConfig);
++        mockAgentService.update.mockResolvedValue({ ...baseAgent });
++        const res = await patchAgent(agentActor, { adapterConfig: { model: "claude-opus-4-1" } });
++
++        expect(res.status, JSON.stringify(res.body)).toBe(200);
++        expect(mockAgentService.update.mock.calls[0][2]).toEqual(
++          expect.objectContaining({ expectedConfiguration: expectedSnapshot() }),
++        );
++      });
++
++      it("sends the read configuration with a PATCH from another agent", async () => {
++        useExisting(storedConfig);
++        mockAgentService.update.mockResolvedValue({ ...baseAgent });
++        const res = await patchAgent({ ...agentActor, agentId: peerId }, { adapterConfig: { model: "claude-opus-4-1" } });
++
++        expect(res.status, JSON.stringify(res.body)).toBe(200);
++        expect(mockAgentService.update.mock.calls[0][2]).toEqual(
++          expect.objectContaining({ expectedConfiguration: expectedSnapshot() }),
++        );
++      });
++
++      it("does not fence a board PATCH without runtimeSettings", async () => {
++        useExisting(storedConfig);
++        mockAgentService.update.mockResolvedValue({ ...baseAgent });
++        const res = await patchAgent(boardActor, { adapterConfig: { model: "claude-opus-4-1" } });
++
++        expect(res.status, JSON.stringify(res.body)).toBe(200);
++        expect(mockAgentService.update.mock.calls[0][2]).not.toHaveProperty("expectedConfiguration");
++      });
++
++      it("sends the read configuration with an agent rollback", async () => {
++        useExisting(storedConfig);
++        mockAgentService.getConfigRevision.mockResolvedValue({
++          id: revisionId,
++          afterConfig: { adapterType: "claude_local", adapterConfig: storedConfig, runtimeConfig: {} },
++        });
++        mockAgentService.rollbackConfigRevision.mockResolvedValue({ ...baseAgent, adapterType: "claude_local" });
++        const res = await rollbackAgent(agentActor);
++
++        expect(res.status, JSON.stringify(res.body)).toBe(200);
++        expect(mockAgentService.rollbackConfigRevision.mock.calls[0][3]).toEqual({
++          expectedConfiguration: expectedSnapshot(),
++        });
++      });
++
++      it("does not fence a board rollback", async () => {
++        useExisting(storedConfig);
++        mockAgentService.getConfigRevision.mockResolvedValue({
++          id: revisionId,
++          afterConfig: { adapterType: "claude_local", adapterConfig: storedConfig, runtimeConfig: {} },
++        });
++        mockAgentService.rollbackConfigRevision.mockResolvedValue({ ...baseAgent, adapterType: "claude_local" });
++        const res = await rollbackAgent(boardActor);
++
++        expect(res.status, JSON.stringify(res.body)).toBe(200);
++        expect(mockAgentService.rollbackConfigRevision.mock.calls[0][3]).toEqual({});
++      });
++    });
++
 +    it("blocks an agent from moving itself to another adapter with permissive defaults", async () => {
 +      useExisting({ model: "claude-sonnet-4-5" });
 +      const res = await patchAgent(agentActor, { adapterType: "codex_local", adapterConfig: {} });
@@ -333,8 +534,8 @@ index 555bc23ccd..9788809eb9 100644
 +      expect(mockAgentService.update).toHaveBeenCalledOnce();
 +    });
 +
-+    it.each([localEnvironmentId, null])("blocks an agent from setting its own defaultEnvironmentId to %s", async (environmentId) => {
-+      mockEnvironmentService.getById.mockResolvedValue({ id: localEnvironmentId, companyId, driver: "local", config: {} });
++    it.each([otherEnvironmentId, null])("blocks an agent from changing its own defaultEnvironmentId to %s", async (environmentId) => {
++      mockEnvironmentService.getById.mockResolvedValue({ id: otherEnvironmentId, companyId, driver: "local", config: {} });
 +      useExisting({}, "claude_local", { defaultEnvironmentId: localEnvironmentId });
 +      denyChangeGrant();
 +      const res = await patchAgent(agentActor, { defaultEnvironmentId: environmentId });
@@ -342,6 +543,16 @@ index 555bc23ccd..9788809eb9 100644
 +      expect(res.status, JSON.stringify(res.body)).toBe(403);
 +      expect(res.body.error).toContain("own run environment (defaultEnvironmentId)");
 +      expect(mockAgentService.update).not.toHaveBeenCalled();
++    });
++
++    it("allows an agent to resend its own defaultEnvironmentId without the grant", async () => {
++      mockEnvironmentService.getById.mockResolvedValue({ id: localEnvironmentId, companyId, driver: "local", config: {} });
++      useExisting({}, "claude_local", { defaultEnvironmentId: localEnvironmentId });
++      denyChangeGrant();
++      const res = await patchAgent(agentActor, { defaultEnvironmentId: localEnvironmentId });
++
++      expect(res.status, JSON.stringify(res.body)).toBe(200);
++      expect(mockAgentService.update).toHaveBeenCalledOnce();
 +    });
 +
 +    it("blocks an agent rollback into a revision with another environment", async () => {
@@ -421,11 +632,136 @@ index 555bc23ccd..9788809eb9 100644
    it("blocks agent-authenticated self-updates that set instructions bundle roots", async () => {
      const app = await createApp({
        type: "agent",
+diff --git a/server/src/__tests__/agent-write-fence.test.ts b/server/src/__tests__/agent-write-fence.test.ts
+new file mode 100644
+index 0000000000..e4a9df8630
+--- /dev/null
++++ b/server/src/__tests__/agent-write-fence.test.ts
+@@ -0,0 +1,89 @@
++import { randomUUID } from "node:crypto";
++import { afterAll, beforeAll, describe, expect, it } from "vitest";
++import { eq } from "drizzle-orm";
++import { agents, companies, createDb } from "@paperclipai/db";
++import { createAgentLifecycle } from "../services/agent-lifecycle.js";
++import { agentService } from "../services/agents.js";
++import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
++
++describe("agent write fence", () => {
++  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
++  let db: ReturnType<typeof createDb>;
++  let companyId: string;
++
++  beforeAll(async () => {
++    database = await startEmbeddedPostgresTestDatabase("agent-write-fence-");
++    db = createDb(database.connectionString);
++    companyId = randomUUID();
++    await db.insert(companies).values({ id: companyId, name: "Fence test", issuePrefix: "CWF" });
++  }, 30_000);
++
++  afterAll(async () => { await database?.cleanup(); });
++
++  async function row(id: string) {
++    const [current] = await db.select().from(agents).where(eq(agents.id, id));
++    return current!;
++  }
++
++  function snapshot(current: Awaited<ReturnType<typeof row>>) {
++    return {
++      adapterType: current.adapterType,
++      adapterConfig: structuredClone(current.adapterConfig),
++      runtimeConfig: structuredClone(current.runtimeConfig),
++      defaultEnvironmentId: current.defaultEnvironmentId,
++    };
++  }
++
++  async function hireWithRevision() {
++    const service = agentService(db);
++    const agent = await createAgentLifecycle(db).requestHire(companyId, {
++      name: "Fenced", role: "engineer", adapterType: "process", adapterConfig: { command: "echo", model: "first" },
++    });
++    await service.update(agent.id, { adapterConfig: { command: "echo", model: "second" } }, { recordRevision: { source: "test" } });
++    const [revision] = await service.listConfigRevisions(agent.id);
++    return { service, agent, revision: revision! };
++  }
++
++  async function restrictAsBoard(id: string) {
++    const current = await row(id);
++    await db.update(agents)
++      .set({ adapterConfig: { ...current.adapterConfig, networkScope: "none" }, updatedAt: new Date() })
++      .where(eq(agents.id, id));
++  }
++
++  it("rejects an update based on a configuration that a restriction replaced", async () => {
++    const { service, agent } = await hireWithRevision();
++    const stale = snapshot(await row(agent.id));
++    await restrictAsBoard(agent.id);
++
++    await expect(service.update(
++      agent.id,
++      { adapterConfig: { ...stale.adapterConfig, model: "third" } },
++      { expectedConfiguration: stale },
++    )).rejects.toThrow("configuration changed while saving");
++
++    expect((await row(agent.id)).adapterConfig).toMatchObject({ model: "second", networkScope: "none" });
++  });
++
++  it("rejects a rollback based on a configuration that a restriction replaced", async () => {
++    const { service, agent, revision } = await hireWithRevision();
++    await service.update(agent.id, { adapterConfig: { command: "echo", model: "third" } });
++    const stale = snapshot(await row(agent.id));
++    await restrictAsBoard(agent.id);
++
++    await expect(service.rollbackConfigRevision(agent.id, revision.id, {}, { expectedConfiguration: stale }))
++      .rejects.toThrow("configuration changed while saving");
++
++    expect((await row(agent.id)).adapterConfig).toMatchObject({ model: "third", networkScope: "none" });
++  });
++
++  it("applies a rollback when the configuration is unchanged", async () => {
++    const { service, agent, revision } = await hireWithRevision();
++    await service.update(agent.id, { adapterConfig: { command: "echo", model: "third" } });
++    const fresh = snapshot(await row(agent.id));
++
++    await service.rollbackConfigRevision(agent.id, revision.id, {}, { expectedConfiguration: fresh });
++
++    expect((await row(agent.id)).adapterConfig).toMatchObject({ model: "second" });
++  });
++});
 diff --git a/server/src/routes/agents.ts b/server/src/routes/agents.ts
-index e95253f8cb..6293c03699 100644
+index e95253f8cb..d5718bf16f 100644
 --- a/server/src/routes/agents.ts
 +++ b/server/src/routes/agents.ts
-@@ -2682,6 +2682,65 @@ export function agentRoutes(
+@@ -5,6 +5,7 @@ import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-
+ import { latestFailedRunsByAgent } from "@paperclipai/shared";
+ import { agentConfigurationSpec } from "@paperclipai/shared";
+ import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
++import type { AgentConfigurationRecord, UpdateAgentOptions } from "../lib/agent-records.js";
+ import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
+ import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
+ import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
+@@ -315,6 +316,21 @@ import { remoteAgentProfileService } from "../services/remote-agent-profiles.js"
+
+ const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
+
++function agentWriteFence(
++  req: Request,
++  existing: Pick<AgentConfigurationRecord, "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId">,
++): Pick<UpdateAgentOptions, "expectedConfiguration"> {
++  if (req.actor.type !== "agent") return {};
++  return {
++    expectedConfiguration: structuredClone({
++      adapterType: existing.adapterType,
++      adapterConfig: existing.adapterConfig,
++      runtimeConfig: existing.runtimeConfig,
++      defaultEnvironmentId: existing.defaultEnvironmentId,
++    }),
++  };
++}
++
+ function requireAgentSkillAssignmentMode(req: Request, _res: Response, next: NextFunction) {
+   if (!AGENT_SKILL_ASSIGNMENT_MODES.includes(req.body?.mode)) {
+     throw unprocessable(
+@@ -2682,6 +2698,120 @@ export function agentRoutes(
      "filesystemSandboxCommand",
    ] as const;
 
@@ -482,16 +818,71 @@ index e95253f8cb..6293c03699 100644
 +    if (req.actor.type !== "agent" || req.actor.agentId !== existing.id) return;
 +    const existingConfig = asRecord(existing.adapterConfig) ?? {};
 +    if (
-+      nextAdapterType === existing.adapterType
-+      && agentHarnessType(existing.adapterType, existingConfig) === agentHarnessType(nextAdapterType, nextConfig)
-+    ) return;
-+    throw forbidden("Only an operator can change the adapter or harness of this agent.");
++      nextAdapterType !== existing.adapterType
++      || agentHarnessType(existing.adapterType, existingConfig) !== agentHarnessType(nextAdapterType, nextConfig)
++    ) throw forbidden("Only an operator can change the adapter or harness of this agent.");
++    if (nextAdapterType !== "paperclip_runner") return;
++    // The same harness can run on another engine, for example codex through
++    // the codex provider or through acpx. Compare the stored engine with the
++    // engine that the write stores (after the runner defaults).
++    const existingEngine = runnerEngine(existingConfig);
++    const nextEngine = runnerEngine(sandboxComparisonBaseline(nextAdapterType, nextConfig));
++    const changedKeys = (["provider", "acpxAgent"] as const).filter((key) => existingEngine[key] !== nextEngine[key]);
++    if (changedKeys.length === 0) return;
++    throw forbidden(`Only an operator can change the runner engine of this agent (${changedKeys.join(", ")}).`);
++  }
++
++  function runnerEngine(config: Record<string, unknown>) {
++    const provider = config.provider ?? "codex";
++    return { provider, acpxAgent: provider === "acpx" ? (config.acpxAgent ?? "claude") : undefined };
++  }
++  const AGENT_PROTECTED_COMMAND_KEYS = ["args", "extraArgs"] as const;
++
++  // The env entries that are not credential references, with the rule of
++  // containsOnlyLocalAdapterCredentialRefs.
++  function nonCredentialEnv(adapterType: string, config: Record<string, unknown>) {
++    const allowedKeys = LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS[agentHarnessType(adapterType, config)] ?? [];
++    return Object.fromEntries(Object.entries(asRecord(config.env) ?? {}).filter(([key, value]) =>
++      !(allowedKeys.includes(key) && isInheritableCredentialReference(value)),
++    ));
++  }
++
++  function assertNoAgentCommandSettingMutation(
++    req: Request,
++    existingAdapterType: string,
++    existingConfig: Record<string, unknown>,
++    nextAdapterType: string,
++    nextConfig: Record<string, unknown>,
++  ) {
++    if (req.actor.type !== "agent") return;
++    const changedKeys: string[] = [];
++    if (!isDeepStrictEqual(nonCredentialEnv(existingAdapterType, existingConfig), nonCredentialEnv(nextAdapterType, nextConfig))) {
++      changedKeys.push("env");
++    }
++    changedKeys.push(...AGENT_PROTECTED_COMMAND_KEYS.filter((key) =>
++      !isDeepStrictEqual(sandboxSettingValue(existingConfig[key]), sandboxSettingValue(nextConfig[key])),
++    ));
++    if (changedKeys.length === 0) return;
++    throw forbidden(`Only an operator can change the command settings of this agent (${changedKeys.join(", ")}).`);
++  }
++
++  function assertNoAgentRunSettingMutation(
++    req: Request,
++    existingAdapterType: string,
++    existingConfig: Record<string, unknown>,
++    nextAdapterType: string,
++    nextConfig: Record<string, unknown>,
++  ) {
++    const existingBaseline = sandboxComparisonBaseline(existingAdapterType, existingConfig);
++    const nextBaseline = sandboxComparisonBaseline(nextAdapterType, nextConfig);
++    assertNoAgentSandboxSettingMutation(req, existingBaseline, nextBaseline);
++    assertNoAgentCommandSettingMutation(req, existingAdapterType, existingBaseline, nextAdapterType, nextBaseline);
 +  }
 +
    const LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS: Record<string, readonly string[]> = {
      ...INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS,
      gemini_local: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-@@ -2732,6 +2791,25 @@ export function agentRoutes(
+@@ -2732,6 +2862,25 @@ export function agentRoutes(
      );
    }
 
@@ -517,15 +908,25 @@ index e95253f8cb..6293c03699 100644
    function summarizeAgentUpdateDetails(patch: Record<string, unknown>) {
      const changedTopLevelKeys = Object.keys(patch).sort();
      const details: Record<string, unknown> = { changedTopLevelKeys };
-@@ -4341,6 +4419,16 @@ export function agentRoutes(
+@@ -4304,6 +4453,7 @@ export function agentRoutes(
+     const revisionId = req.params.revisionId as string;
+     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+     if (!existing) return;
++    const writeFence = agentWriteFence(req, existing);
+     await assertCanUpdateAgent(req, existing);
+
+     const revision = await svc.getConfigRevision(id, revisionId);
+@@ -4341,6 +4491,18 @@ export function agentRoutes(
        rollbackAdapterType,
        true,
      );
 +    if (req.actor.type === "agent" && req.actor.agentId === existing.id) {
-+      assertNoAgentSandboxSettingMutation(
++      assertNoAgentRunSettingMutation(
 +        req,
-+        sandboxComparisonBaseline(existing.adapterType, asRecord(existing.adapterConfig) ?? {}),
-+        sandboxComparisonBaseline(rollbackAdapterType, rollbackAdapterConfig),
++        existing.adapterType,
++        asRecord(existing.adapterConfig) ?? {},
++        rollbackAdapterType,
++        rollbackAdapterConfig,
 +      );
 +    }
 +    assertNoAgentAdapterSwitch(req, existing, rollbackAdapterType, rollbackAdapterConfig);
@@ -534,29 +935,84 @@ index e95253f8cb..6293c03699 100644
      assertExternalInstructionsAdmin(req, existing);
      assertExternalInstructionsAdmin(req, {
        ...existing,
-@@ -5696,6 +5784,14 @@ export function agentRoutes(
+@@ -4361,7 +4523,7 @@ export function agentRoutes(
+     const updated = await svc.rollbackConfigRevision(id, revisionId, {
+       agentId: actor.agentId,
+       userId: actor.actorType === "user" ? actor.actorId : null,
+-    });
++    }, writeFence);
+     if (!updated) {
+       res.status(404).json({ error: "Revision not found" });
+       return;
+@@ -5523,6 +5685,7 @@ export function agentRoutes(
+     const id = req.params.id as string;
+     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+     if (!existing) return;
++    const writeFence = agentWriteFence(req, existing);
+
+     if (hasOwn(req.body as object, "permissions")) {
+       res.status(422).json({ error: "Use /api/agents/:id/permissions for permission changes" });
+@@ -5696,6 +5859,16 @@ export function agentRoutes(
            rawEffectiveAdapterConfig,
          );
        }
 +      if (req.actor.type === "agent" && req.actor.agentId === existing.id) {
-+        assertNoAgentSandboxSettingMutation(
++        assertNoAgentRunSettingMutation(
 +          req,
-+          sandboxComparisonBaseline(existing.adapterType, existingAdapterConfig),
-+          sandboxComparisonBaseline(requestedAdapterType, rawEffectiveAdapterConfig),
++          existing.adapterType,
++          existingAdapterConfig,
++          requestedAdapterType,
++          rawEffectiveAdapterConfig,
 +        );
 +      }
 +      assertNoAgentAdapterSwitch(req, existing, requestedAdapterType, rawEffectiveAdapterConfig);
        const existingRunnerProvider =
          existing.adapterType === "paperclip_runner"
            ? existingAdapterConfig.provider
-@@ -5740,6 +5836,7 @@ export function agentRoutes(
+@@ -5740,6 +5913,8 @@ export function agentRoutes(
          adapterConfig: patchData.adapterConfig,
        });
      }
-+    await assertCanSetOwnDefaultEnvironment(req, existing, hasOwn(patchData, "defaultEnvironmentId"));
++    await assertCanSetOwnDefaultEnvironment(req, existing, hasOwn(patchData, "defaultEnvironmentId")
++      && (patchData.defaultEnvironmentId ?? null) !== (existing.defaultEnvironmentId ?? null));
      const nextAiConfig = (patchData.adapterConfig ?? existing.adapterConfig) as Record<string, unknown>;
      if (existing.runtimeConfig.aiConnection && requestedRuntimeConfig && !requestedRuntimeConfig.aiConnection
        && !isAgentSetupDraft(existing)) {
+@@ -5817,6 +5992,7 @@ export function agentRoutes(
+         adapterType: existing.adapterType, adapterConfig: existing.adapterConfig,
+         runtimeConfig: existing.runtimeConfig, defaultEnvironmentId: existing.defaultEnvironmentId,
+       } } : {}),
++      ...writeFence,
+       recordRevision: {
+         createdByAgentId: actor.agentId,
+         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
+diff --git a/server/src/services/agents.ts b/server/src/services/agents.ts
+index 8c660e7479..233d2207b4 100644
+--- a/server/src/services/agents.ts
++++ b/server/src/services/agents.ts
+@@ -17,6 +17,7 @@ import {
+   containsRedactedMarker,
+   configPatchFromSnapshot,
+ } from "../lib/agent-records.js";
++import type { UpdateAgentOptions } from "../lib/agent-records.js";
+ import { createAgentLifecycle } from "./agent-lifecycle.js";
+
+ export { hasAgentShortnameCollision, deduplicateAgentName } from "../lib/agent-records.js";
+@@ -87,6 +88,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
+       id: string,
+       revisionId: string,
+       actor: { agentId?: string | null; userId?: string | null },
++      options?: { expectedConfiguration?: UpdateAgentOptions["expectedConfiguration"] },
+     ) => {
+       const revision = await db
+         .select()
+@@ -100,6 +102,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
+
+       const patch = configPatchFromSnapshot(revision.afterConfig);
+       return updateAgent(id, patch, {
++        ...(options?.expectedConfiguration ? { expectedConfiguration: options.expectedConfiguration } : {}),
+         recordRevision: {
+           createdByAgentId: actor.agentId ?? null,
+           createdByUserId: actor.userId ?? null,
 --
 2.54.0
-
