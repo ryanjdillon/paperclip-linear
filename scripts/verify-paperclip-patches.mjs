@@ -9,9 +9,11 @@
 //   a resolved card as applied:false, and passes the expected arguments.
 // - The runner callback bridge allows GET /api/companies/:id/labels, and
 //   still denies label create and label routes below it.
-// - An agent key cannot change its own sandbox and permission settings or
-//   adapter, and needs the change grant to set its own defaultEnvironmentId,
-//   on PATCH /api/agents/:id and on configuration rollback (patch 0003).
+// - An agent key cannot change its own sandbox and permission settings,
+//   command settings, adapter or runner engine, and needs the change grant
+//   to change its own defaultEnvironmentId, on PATCH /api/agents/:id and on
+//   configuration rollback; an agent's write carries the write fence
+//   (patch 0003).
 import { readFile, readdir } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
@@ -174,79 +176,126 @@ for (const [label, setup, call, message] of [
 
 // Agent routes (patch 0003): agentRoutes needs a database and many services,
 // so lift the patched helpers and the patched call sites out of server.mjs
-// and run them with stubs for the closure names. The agent harness,
-// forbidden() and authorizationDeniedDetails() are the real bundle exports.
+// and run them with stubs for the closure names. The agent harness, the
+// runner config normaliser, forbidden() and authorizationDeniedDetails() are
+// the real bundle exports, and the credential env rule is the bundle's own.
 {
   function slice(text, startMarker, endMarker, from = 0, what = startMarker) {
     const start = text.indexOf(startMarker, from);
-    assert.notEqual(start, -1, `server.mjs has no ${what}: the bundle layout changed, rebase patch 0003`);
+    assert.notEqual(start, -1, `the bundle has no ${what}: the layout changed, rebase patch 0003`);
     const end = text.indexOf(endMarker, start + startMarker.length);
-    assert.notEqual(end, -1, `cannot find the end of ${what} in server.mjs: rebase patch 0003`);
+    assert.notEqual(end, -1, `cannot find the end of ${what} in the bundle: rebase patch 0003`);
     return { start, end, text: text.slice(start, end) };
   }
-  const routesStart = server.indexOf("function agentRoutes(db, ");
-  assert.notEqual(routesStart, -1, "server.mjs has no agentRoutes");
-  const helpers = slice(server, "  // ryanjdillon/paperclip-linear patch 0003", "  const LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS = {", routesStart, "the patch 0003 helpers").text;
-  const envHelper = slice(server, "  async function assertCanSetOwnDefaultEnvironment(", "  function summarizeAgentUpdateDetails(", routesStart, "assertCanSetOwnDefaultEnvironment").text;
+  const routes = slice(server, "function agentRoutes(db, ", "\n}\n", 0, "agentRoutes");
+  const helpers = slice(server, "  // ryanjdillon/paperclip-linear patch 0003", "  const POOL_AUTH_OVERRIDE_ENV_KEYS = [", routes.start, "the patch 0003 helpers");
+  const envHelper = slice(server, "  async function assertCanSetOwnDefaultEnvironment(", "  function summarizeAgentUpdateDetails(", routes.start, "assertCanSetOwnDefaultEnvironment");
+  const credentials = slice(server, "  const INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS = {", "  async function applyHiringAgentAuthInheritance(", routes.start, "the credential env keys");
+
+  // Each name that the lifted code takes from its scope must be declared in
+  // agentRoutes outside the patch 0003 code, or imported by server.mjs.
+  const patchHelpersEnd = server.indexOf("  const LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS = {", helpers.start);
+  const unpatchedRoutes = server.slice(routes.start, helpers.start) + server.slice(patchHelpersEnd, envHelper.start) + server.slice(envHelper.end, routes.end);
+  const escape = (name) => name.replace(/[$]/g, "\\$&");
+  for (const name of [
+    "asRecord7", "access2", "hasOwn3", "applyCreateDefaultsByAdapterType", "LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS",
+    "isInheritableCredentialReference", "INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS",
+  ]) {
+    assert.ok(new RegExp(`(function ${escape(name)}\\(|const ${escape(name)} = )`).test(unpatchedRoutes),
+      `${name} is not declared in agentRoutes: the bundle names changed, rebase patch 0003`);
+  }
+  const imports = server.slice(0, routes.start).match(/^import \{[^}]*\} from [^;]+;/gms) ?? [];
+  for (const name of ["isDeepStrictEqual5", "agentHarnessType", "normalizeClaudeRunnerOptions", "forbidden", "authorizationDeniedDetails"]) {
+    assert.ok(imports.some((block) => new RegExp(`(^|[\\s{,])(\\w+ as )?${escape(name)}\\s*[,}]`).test(block)),
+      `server.mjs does not import ${name}: the bundle names changed, rebase patch 0003`);
+  }
 
   // A call site must be inside its route and before the write.
   function callSite(route, write, startMarker, endMarker, what) {
-    const r = slice(server, route, "\n  router.", routesStart, route);
+    const r = slice(server, route, "\n  router.", routes.start, route);
     const site = slice(server, startMarker, endMarker, r.start, what);
     const writeAt = server.indexOf(write, r.start);
     assert.ok(site.end < r.end && writeAt !== -1 && site.end < writeAt, `${what} is not in its route before ${write}`);
-    return site.text;
+    return { ...site, route: r };
   }
   const patchRoute = 'router.patch("/agents/:id", ';
   const rollbackRoute = 'router.post("/agents/:id/config-revisions/:revisionId/rollback", ';
   const patchAdapterChecks = callSite(patchRoute, "svc.update(",
-    '      if (req.actor.type === "agent" && req.actor.agentId === existing.id) {\n        assertNoAgentSandboxSettingMutation(',
-    "      const existingRunnerProvider = ", "the PATCH sandbox and adapter checks");
+    '      if (req.actor.type === "agent" && req.actor.agentId === existing.id) {\n        assertNoAgentRunSettingMutation(',
+    "      const existingRunnerProvider = ", "the PATCH run setting and adapter checks");
   const patchEnvCheck = callSite(patchRoute, "svc.update(",
-    '    await assertCanSetOwnDefaultEnvironment(req, existing, hasOwn3(patchData, "defaultEnvironmentId"));',
-    "\n", "the PATCH defaultEnvironmentId check");
+    "\n    await assertCanSetOwnDefaultEnvironment(", "\n    const nextAiConfig = ", "the PATCH defaultEnvironmentId check");
+  // The environment check must run on every PATCH, so after the block that
+  // runs only when the patch touches the adapter configuration.
+  const adapterBlock = slice(server, "\n    if (touchesAdapterConfiguration) {\n", "\n    }\n", patchEnvCheck.route.start, "the PATCH adapter block");
+  assert.ok(adapterBlock.start < patchAdapterChecks.start && patchAdapterChecks.end < adapterBlock.end,
+    "the PATCH run setting checks are not in the adapter block");
+  assert.ok(patchEnvCheck.start > adapterBlock.end, "the PATCH defaultEnvironmentId check is inside the adapter block");
   const rollbackChecks = callSite(rollbackRoute, "svc.rollbackConfigRevision(",
-    '    if (req.actor.type === "agent" && req.actor.agentId === existing.id) {\n      assertNoAgentSandboxSettingMutation(',
+    '    if (req.actor.type === "agent" && req.actor.agentId === existing.id) {\n      assertNoAgentRunSettingMutation(',
     "    assertExternalInstructionsAdmin(req, existing);", "the rollback checks");
+  // The write fence: both routes read it before their checks and pass it to
+  // the write.
+  for (const [route, write] of [[patchRoute, "...writeFence,\n"], [rollbackRoute, "}, writeFence);"]]) {
+    const read = callSite(route, write.trim() === "...writeFence," ? "svc.update(" : "svc.rollbackConfigRevision(",
+      "    const writeFence = agentWriteFence(req, existing);\n", "\n", `the write fence read in ${route}`);
+    const writeAt = server.indexOf(write, read.end);
+    assert.ok(writeAt !== -1 && writeAt < read.route.end, `${route} does not pass the write fence to the write`);
+  }
+  {
+    const r = slice(server, patchRoute, "\n  router.", routes.start, patchRoute);
+    const options = slice(server, "    const updateOptions = {\n", "\n    };\n", r.start, "the PATCH update options");
+    assert.ok(options.text.includes("      ...writeFence,\n"), "the PATCH update options do not include the write fence");
+    assert.ok(server.indexOf("svc.update(", r.start) > options.end, "the PATCH update options come after the write");
+  }
 
   const sharedFile = await findRuntimeFile("function agentHarnessType(");
   const { agentHarnessType, normalizeClaudeRunnerOptions } = await import(sharedFile);
+  const runnerFile = await findRuntimeFile("function normalizePaperclipRunnerAdapterConfig(");
+  const { normalizePaperclipRunnerAdapterConfig } = await import(runnerFile);
   const errorsFile = await findRuntimeFile("function forbidden(");
   const { forbidden } = await import(errorsFile);
   const { authorizationDeniedDetails } = await import(factoryFile);
-  for (const [name, fn] of Object.entries({ agentHarnessType, normalizeClaudeRunnerOptions, forbidden, authorizationDeniedDetails })) {
+  for (const [name, fn] of Object.entries({ agentHarnessType, normalizeClaudeRunnerOptions, normalizePaperclipRunnerAdapterConfig, forbidden, authorizationDeniedDetails })) {
     assert.equal(typeof fn, "function", `the runtime does not export ${name}`);
   }
 
-  // The PATCH route merges adapterConfig into the stored config, or takes
-  // the sent config when adapterType changes, then runs the sandbox and
-  // adapter checks only when the patch touches the adapter configuration.
-  // The defaultEnvironmentId check runs on every patch.
+  // A small model of the PATCH route: it merges adapterConfig into the stored
+  // config (or takes the sent config when adapterType changes or with
+  // replaceAdapterConfig), normalises a runner config, and runs the run
+  // setting and adapter checks only when the patch touches the adapter
+  // configuration. The defaultEnvironmentId check runs on every patch.
   const closure = [
     "applyCreateDefaultsByAdapterType", "agentHarnessType", "normalizeClaudeRunnerOptions", "isDeepStrictEqual5",
-    "asRecord7", "forbidden", "authorizationDeniedDetails", "access2", "hasOwn3",
+    "asRecord7", "forbidden", "authorizationDeniedDetails", "access2", "hasOwn3", "normalizePaperclipRunnerAdapterConfig",
   ];
-  const build = new Function(...closure, `${helpers}\n${envHelper}\nreturn {
+  const build = new Function(...closure, `${credentials.text}\n${helpers.text}\n${envHelper.text}\nreturn {
+    agentWriteFence,
     async patch(req, existing, patchData) {
       const existingAdapterConfig = asRecord7(existing.adapterConfig) ?? {};
+      const replaceAdapterConfig = patchData.replaceAdapterConfig === true;
       if (hasOwn3(patchData, "adapterType") || hasOwn3(patchData, "adapterConfig")) {
         const requestedAdapterType = patchData.adapterType ?? existing.adapterType;
         const changingAdapterType = requestedAdapterType !== existing.adapterType;
-        const rawEffectiveAdapterConfig = changingAdapterType
-          ? { ...(patchData.adapterConfig ?? {}) }
-          : { ...existingAdapterConfig, ...(patchData.adapterConfig ?? {}) };
-${patchAdapterChecks}
+        const requested = patchData.adapterConfig ?? null;
+        let rawEffectiveAdapterConfig = requested
+          ? (changingAdapterType || replaceAdapterConfig ? { ...requested } : { ...existingAdapterConfig, ...requested })
+          : (changingAdapterType ? {} : existingAdapterConfig);
+        if (requestedAdapterType === "paperclip_runner") {
+          rawEffectiveAdapterConfig = normalizePaperclipRunnerAdapterConfig(requestedAdapterType, rawEffectiveAdapterConfig);
+        }
+${patchAdapterChecks.text}
       }
-${patchEnvCheck}
+${patchEnvCheck.text}
     },
     async rollback(req, existing, rollbackConfig) {
       const rollbackAdapterType = rollbackConfig.adapterType;
       const rollbackAdapterConfig = asRecord7(rollbackConfig.adapterConfig) ?? {};
-${rollbackChecks}
+${rollbackChecks.text}
     },
   };`);
 
-  function routes({ grant = false } = {}) {
+  function agentRoutesWith({ grant = false } = {}) {
     const decisions = [];
     const access = {
       async decide(input) {
@@ -257,43 +306,55 @@ ${rollbackChecks}
     };
     const asRecord = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : null);
     const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
-    // Create defaults are a stub: none of the cases below depend on them.
+    // Create defaults: the runner normaliser is real; the other adapters'
+    // defaults are a stub, and no case below depends on them.
+    const createDefaults = (type, config) =>
+      type === "paperclip_runner" ? normalizePaperclipRunnerAdapterConfig(type, { ...config }) : { ...config };
     const deps = {
-      applyCreateDefaultsByAdapterType: (_type, config) => ({ ...config }), agentHarnessType, normalizeClaudeRunnerOptions,
-      isDeepStrictEqual5: isDeepStrictEqual, asRecord7: asRecord, forbidden, authorizationDeniedDetails, access2: access, hasOwn3: hasOwn,
+      applyCreateDefaultsByAdapterType: createDefaults, agentHarnessType, normalizeClaudeRunnerOptions,
+      isDeepStrictEqual5: isDeepStrictEqual, asRecord7: asRecord, forbidden, authorizationDeniedDetails, access2: access,
+      hasOwn3: hasOwn, normalizePaperclipRunnerAdapterConfig,
     };
     return { ...build(...closure.map((name) => deps[name])), decisions };
   }
 
   const agentId = "agent-1";
+  const secretRef = { type: "secret_ref", secretId: "secret-1" };
   const existing = {
-    id: agentId, companyId: "company-1", adapterType: "claude_local",
-    adapterConfig: { model: "claude-sonnet-4-5", dangerouslySkipPermissions: false }, defaultEnvironmentId: null,
+    id: agentId, companyId: "company-1", adapterType: "claude_local", runtimeConfig: {}, defaultEnvironmentId: null,
+    adapterConfig: { model: "claude-sonnet-4-5", dangerouslySkipPermissions: false, env: { FOO: "bar", ANTHROPIC_API_KEY: secretRef }, args: ["--safe"] },
   };
+  const plain = { ...existing, adapterConfig: { model: "claude-sonnet-4-5", dangerouslySkipPermissions: false } };
+  const legacyRunner = { ...existing, adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "codex", model: "gpt-5.4" } };
   const self = { actor: { type: "agent", agentId, companyId: "company-1" } };
   const peer = { actor: { type: "agent", agentId: "agent-2", companyId: "company-1" } };
   const board = { actor: { type: "board", userId: "user-1" } };
   const denied = (message) => (e) => e?.status === 403 && String(e?.message).includes(message);
 
   const changes = [
-    ["defaultEnvironmentId", { defaultEnvironmentId: "env-1" }, "own run environment (defaultEnvironmentId)"],
-    ["adapterConfig.dangerouslySkipPermissions", { adapterConfig: { dangerouslySkipPermissions: true } }, "sandbox and permission settings (dangerouslySkipPermissions)"],
-    ["adapterType", { adapterType: "codex_local", adapterConfig: { model: "gpt-5.4", dangerouslySkipPermissions: false } }, "adapter or harness"],
+    ["defaultEnvironmentId", existing, { defaultEnvironmentId: "env-1" }, "own run environment (defaultEnvironmentId)"],
+    ["adapterConfig.dangerouslySkipPermissions", existing, { adapterConfig: { dangerouslySkipPermissions: true } }, "sandbox and permission settings (dangerouslySkipPermissions)"],
+    ["a protected key dropped by replaceAdapterConfig", plain, { adapterConfig: { model: "claude-sonnet-4-5" }, replaceAdapterConfig: true }, "sandbox and permission settings (dangerouslySkipPermissions)"],
+    ["an empty env", existing, { adapterConfig: { env: {} } }, "command settings of this agent (env)"],
+    ["args dropped by replaceAdapterConfig", existing, { adapterConfig: { model: "claude-sonnet-4-5", dangerouslySkipPermissions: false, env: existing.adapterConfig.env }, replaceAdapterConfig: true }, "command settings of this agent (args)"],
+    ["extraArgs", existing, { adapterConfig: { extraArgs: ["--yolo"] } }, "command settings of this agent (extraArgs)"],
+    ["adapterType", plain, { adapterType: "codex_local", adapterConfig: { model: "gpt-5.4", dangerouslySkipPermissions: false } }, "adapter or harness"],
+    ["the runner engine (acpx codex to codex)", legacyRunner, { adapterConfig: { model: "gpt-5.5" } }, "runner engine of this agent (provider, acpxAgent)"],
   ];
-  for (const [label, patch, message] of changes) {
-    await assert.rejects(routes().patch(self, existing, patch), denied(message), `self PATCH of ${label} is not refused with 403`);
+  for (const [label, stored, patch, message] of changes) {
+    await assert.rejects(agentRoutesWith().patch(self, stored, patch), denied(message), `self PATCH of ${label} is not refused with 403`);
   }
   {
-    const r = routes();
+    const r = agentRoutesWith();
     await r.patch(self, existing, { defaultEnvironmentId: "env-1" }).catch(() => {});
     assert.ok(r.decisions.some((d) => d.scope?.requiresChangeGrant === true && d.resource?.agentId === agentId),
       "self PATCH of defaultEnvironmentId does not ask for the change grant");
-    await routes({ grant: true }).patch(self, existing, { defaultEnvironmentId: "env-1" });
+    await agentRoutesWith({ grant: true }).patch(self, existing, { defaultEnvironmentId: "env-1" });
   }
   for (const [who, req] of [["a board user", board], ["another agent", peer]]) {
-    for (const [label, patch] of changes) {
-      const r = routes();
-      await r.patch(req, existing, patch);
+    for (const [label, stored, patch] of changes) {
+      const r = agentRoutesWith();
+      await assert.doesNotReject(r.patch(req, stored, patch), `${who}: PATCH of ${label} is refused`);
       assert.equal(r.decisions.length, 0, `${who}: PATCH of ${label} asked for a grant`);
     }
   }
@@ -301,25 +362,69 @@ ${rollbackChecks}
     ["a non-protected adapterConfig key", { adapterConfig: { model: "claude-opus-4-1" } }],
     ["a protected key with its stored value", { adapterConfig: { dangerouslySkipPermissions: false } }],
     ["null for an unset protected key", { adapterConfig: { networkScope: null } }],
+    ["only a credential reference in env", { adapterConfig: { env: { FOO: "bar", ANTHROPIC_API_KEY: { type: "secret_ref", secretId: "secret-2" } } } }],
+    ["defaultEnvironmentId with its stored value", { defaultEnvironmentId: null }],
     ["a profile field", { title: "Engineer" }],
   ]) {
-    const r = routes();
-    await r.patch(self, existing, patch);
+    const r = agentRoutesWith();
+    await assert.doesNotReject(r.patch(self, existing, patch), `self PATCH of ${label} is refused`);
     assert.equal(r.decisions.length, 0, `self PATCH of ${label} asked for a grant`);
   }
 
   const revision = (extra) => ({ adapterType: "claude_local", adapterConfig: existing.adapterConfig, runtimeConfig: {}, defaultEnvironmentId: null, ...extra });
   const rollbacks = [
-    ["another environment", revision({ defaultEnvironmentId: "env-1" }), "own run environment (defaultEnvironmentId)"],
-    ["a permission setting", revision({ adapterConfig: { model: "claude-sonnet-4-5", dangerouslySkipPermissions: true } }), "sandbox and permission settings (dangerouslySkipPermissions)"],
-    ["another adapter", revision({ adapterType: "codex_local", adapterConfig: { model: "gpt-5.4", dangerouslySkipPermissions: false } }), "adapter or harness"],
+    ["another environment", existing, revision({ defaultEnvironmentId: "env-1" }), "own run environment (defaultEnvironmentId)"],
+    ["a permission setting", existing, revision({ adapterConfig: { ...existing.adapterConfig, dangerouslySkipPermissions: true } }), "sandbox and permission settings (dangerouslySkipPermissions)"],
+    ["a revision without env", existing, revision({ adapterConfig: { ...existing.adapterConfig, env: undefined } }), "command settings of this agent (env)"],
+    ["another adapter", plain, revision({ adapterType: "codex_local", adapterConfig: { model: "gpt-5.4", dangerouslySkipPermissions: false } }), "adapter or harness"],
+    ["another runner engine", legacyRunner, revision({ adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-5.4" } }), "runner engine of this agent"],
   ];
-  for (const [label, config, message] of rollbacks) {
-    await assert.rejects(routes().rollback(self, existing, config), denied(message), `self rollback to ${label} is not refused with 403`);
-    await routes().rollback(board, existing, config);
-    await routes().rollback(peer, existing, config);
+  for (const [label, stored, config, message] of rollbacks) {
+    await assert.rejects(agentRoutesWith().rollback(self, stored, config), denied(message), `self rollback to ${label} is not refused with 403`);
+    await assert.doesNotReject(agentRoutesWith().rollback(board, stored, config), `a board rollback to ${label} is refused`);
+    await assert.doesNotReject(agentRoutesWith().rollback(peer, stored, config), `another agent's rollback to ${label} is refused`);
   }
-  await routes().rollback(self, existing, revision({ adapterConfig: { model: "claude-opus-4-1", dangerouslySkipPermissions: false } }));
+  await assert.doesNotReject(agentRoutesWith().rollback(self, existing, revision({ adapterConfig: { ...existing.adapterConfig, model: "claude-opus-4-1" } })),
+    "a self rollback that changes only the model is refused");
+
+  // The write fence: an agent's write carries a copy of the configuration
+  // that the route read; a board user's write does not.
+  {
+    const { agentWriteFence } = agentRoutesWith();
+    const fence = agentWriteFence(self, existing);
+    assert.deepEqual(fence, { expectedConfiguration: {
+      adapterType: existing.adapterType, adapterConfig: existing.adapterConfig,
+      runtimeConfig: existing.runtimeConfig, defaultEnvironmentId: existing.defaultEnvironmentId,
+    } }, "the write fence does not hold the read configuration");
+    assert.notEqual(fence.expectedConfiguration.adapterConfig, existing.adapterConfig, "the write fence does not copy the read configuration");
+    assert.deepEqual(agentWriteFence(peer, existing).expectedConfiguration, fence.expectedConfiguration, "another agent's write is not fenced");
+    assert.deepEqual(agentWriteFence(board, existing), {}, "a board user's write is fenced");
+  }
+
+  // The rollback service passes the fence to the save, which rejects a
+  // stale write (the release's updateAgentConfiguration).
+  {
+    const serviceFile = await findRuntimeFile("    rollbackConfigRevision: async (id, revisionId, actor, options) => {");
+    const serviceSource = await readFile(serviceFile, "utf8");
+    const method = slice(serviceSource, "    rollbackConfigRevision: async (id, revisionId, actor, options) => {", "\n    },\n", 0, "rollbackConfigRevision");
+    const names = ["db", "agentConfigRevisions", "and6", "eq6", "containsRedactedMarker", "unprocessable", "configPatchFromSnapshot", "updateAgent"];
+    const service = new Function(...names, `return {\n${method.text.replace(/^ {4}/, "")}\n} };`);
+    const saves = [];
+    const deps = {
+      db: { select: () => ({ from: () => ({ where: () => ({ then: (fn) => Promise.resolve(fn([{ id: "revision-1", afterConfig: {} }])) }) }) }) },
+      agentConfigRevisions: { agentId: "agentId", id: "id" }, and6: () => null, eq6: () => null,
+      containsRedactedMarker: () => false, unprocessable: (m) => new Error(m), configPatchFromSnapshot: () => ({ name: "patch" }),
+      updateAgent: async (id, patch, options) => { saves.push(options); return { id }; },
+    };
+    const svc = service(...names.map((name) => deps[name]));
+    const expectedConfiguration = { adapterType: "claude_local", adapterConfig: {}, runtimeConfig: {}, defaultEnvironmentId: null };
+    await svc.rollbackConfigRevision("agent-1", "revision-1", {}, { expectedConfiguration });
+    await svc.rollbackConfigRevision("agent-1", "revision-1", {}, {});
+    await svc.rollbackConfigRevision("agent-1", "revision-1", {});
+    assert.deepEqual(saves[0].expectedConfiguration, expectedConfiguration, "rollbackConfigRevision does not pass the write fence to the save");
+    assert.ok(!("expectedConfiguration" in saves[1]) && !("expectedConfiguration" in saves[2]), "rollbackConfigRevision adds a write fence that it was not given");
+    assert.equal(saves[0].recordRevision.source, "rollback");
+  }
 }
 
 console.log("paperclip patches: verified issues.answerQuestions, the bridge labels route and the agent self-edit checks");
