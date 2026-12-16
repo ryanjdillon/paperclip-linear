@@ -28,6 +28,16 @@ Current patches:
   Agents need the read to find the id of a team label such as `linear:BRY`.
   Label create stays denied: the reconcile Job creates the labels. There is
   no upstream patch for this change.
+- `0003-agent-self-edit-keys` (DIL-1213): when an agent key edits its own
+  record (`PATCH /api/agents/:id` or a configuration rollback), a change to
+  a sandbox or permission key in `adapterConfig` (such as
+  `dangerouslySkipPermissions`, `permissionMode` or `networkScope`) returns
+  403, a change of `adapterType` or of the runner harness returns 403, and
+  `defaultEnvironmentId` needs the `agents:configure` change grant. Board
+  users and other agents are not affected. It is a backport of upstream
+  PR #23161 and of our fork commit `66374ea3fe`, without the write fence of
+  #23161 (`expectedConfiguration`), which needs code that is not in the
+  release.
 
 ## How the build fails when a patch is stale
 
@@ -55,8 +65,8 @@ those ways and checks that the check fails.
 | Where | What it tests | Runs in |
 | --- | --- | --- |
 | `plugins/linear/tests/answer-questions.spec.ts` | Worker side only: the JSON-RPC request that `ctx.issues.answerQuestions` sends (method and params), and the SDK test harness (capability, member, kind, replay). The harness does not model the addressee policy. | `just check`, CI |
-| `scripts/verify-paperclip-patches.mjs` | Bridge: the allowlist allows `GET` labels and denies label create, delete and the routes below labels. Host side, in the patched image: the RPC handler is gated on `issue.interactions.respond` and passes its params on; the host service method, run with stubs for its database and services, runs its checks in order, refuses bad calls before the service, replays a resolved card as `applied: false`, and calls the service with the expected arguments. | The image build, CI |
-| `patches/upstream/` tests | Host side against a real database: answer, delivery queued, member and viewer refusal, wrong kind and invalid answers, replay; and the RPC gate. | By hand only (below) |
+| `scripts/verify-paperclip-patches.mjs` | Bridge: the allowlist allows `GET` labels and denies label create, delete and the routes below labels. Host side, in the patched image: the RPC handler is gated on `issue.interactions.respond` and passes its params on; the host service method, run with stubs for its database and services, runs its checks in order, refuses bad calls before the service, replays a resolved card as `applied: false`, and calls the service with the expected arguments. Agent routes: the patch 0003 helpers and their call sites in the PATCH and rollback routes (which must come before the write), run with stubs for the services: a self edit of `defaultEnvironmentId` without the grant, of `adapterConfig.dangerouslySkipPermissions`, or of `adapterType` returns 403; a board user and another agent can make these changes; a self edit of a key that is not protected passes. | The image build, CI |
+| `patches/upstream/` tests | `0001`, host side against a real database: answer, delivery queued, member and viewer refusal, wrong kind and invalid answers, replay; and the RPC gate. `0003`, the agent routes with mocked services (`agent-permissions-routes.test.ts`): each protected key, `replaceAdapterConfig`, adapter and harness switch, `defaultEnvironmentId` with and without the grant, rollback, board user and peer agent. | By hand only (below) |
 
 Nothing in CI tests the worker and the host together, or the addressee
 policy and the agent wake. Check those live after a deploy.
@@ -75,6 +85,7 @@ npx pnpm@9.15.4 install --frozen-lockfile --ignore-scripts \
 npx pnpm@9.15.4 --filter "@paperclipai/server^..." run build   # some packages fail to build; the tests still run
 (cd packages/plugins/sdk && npx vitest run tests/host-client-factory.test.ts)
 (cd server && npx vitest run src/__tests__/plugin-orchestration-apis.test.ts -t "answerQuestions|respondInteraction")
+(cd server && npx vitest run src/__tests__/agent-permissions-routes.test.ts)
 ```
 
 The server tests start an embedded Postgres. If the host cannot run it,
@@ -87,7 +98,10 @@ the SDK pins.
 
 1. Check the upstream release. If it has `issues.answerQuestions`, delete
    the patch files, the `patchedDependencies` entry, and the patch step in
-   the `Dockerfile`, and supersede ADR 0002.
+   the `Dockerfile`, and supersede ADR 0002. If it has the agent self-edit
+   checks (`AGENT_PROTECTED_SANDBOX_KEYS` in `server/src/routes/agents.ts`,
+   and the change grant for `defaultEnvironmentId`), delete the `0003`
+   patches and their checks in the verify script.
 2. Copy the target files out of the new image. The chunk names change with
    each release; find the files by content:
 
@@ -97,11 +111,16 @@ the SDK pins.
    grep -l 'async respondInteraction(params)' rt/*.mjs        # host service
    grep -l 'function createHostClientHandlers(' rt/*.mjs      # host RPC handlers
    grep -l 'Route not allowed: ' rt/*.mjs                     # bridge allowlist
+   grep -l 'function assertNoAgentProcessAdapterMutation(' rt/*.mjs  # agent routes
    ```
 
 3. In a scratch git repo with those files at `server/dist-runtime/`, make
    the edits that `patches/upstream/` shows, in the bundle's style. For
-   `0002`, add the labels route after the `GET` issues route. Run
+   `0002`, add the labels route after the `GET` issues route. `0001` and
+   `0003` both change `server.mjs`, so make `0003` on top of `0001`: the
+   build applies the patches in order. The verify script calls the `0003`
+   helpers with the bundle's names for the values they use (such as
+   `asRecord7` and `access2`); check these names in the new bundle. Run
    `node --check` on each file.
 4. Write the `git diff` of each change to its `patches/paperclip-image/*.patch`
    (keep the header), and write `sha256sum server/dist-runtime/<file>` of the
