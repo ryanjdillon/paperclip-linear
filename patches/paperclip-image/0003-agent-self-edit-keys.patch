@@ -6,16 +6,41 @@ Applies in /app to the esbuild runtime bundle that the image runs
 (node server/dist-runtime/index.mjs), after patch 0001, which also
 changes server.mjs. SHA256SUMS pins the unpatched files.
 When an agent key edits its own record (PATCH /api/agents/:id or a
-configuration rollback): a change to a sandbox or permission key
-returns 403, a change of adapter or harness returns 403, and
-defaultEnvironmentId needs the agents:configure change grant.
+configuration rollback): a change to a sandbox or permission key, to a
+non-credential env entry, args or extraArgs, to the adapter, harness
+or runner engine returns 403, and a change of defaultEnvironmentId
+needs the agents:configure change grant. A PATCH or rollback from any
+agent sends the read configuration as expectedConfiguration (write
+fence); the rollback service passes it to the save.
 Source form and tests: patches/upstream/0003-agent-self-edit-keys.patch.
 
+diff --git a/server/dist-runtime/chunk-3B7G6QJJ.mjs b/server/dist-runtime/chunk-3B7G6QJJ.mjs
+index ee212cc..c521fb1 100644
+--- a/server/dist-runtime/chunk-3B7G6QJJ.mjs
++++ b/server/dist-runtime/chunk-3B7G6QJJ.mjs
+@@ -2213,7 +2213,7 @@ function agentService(db, budgetHooks = {}) {
+     },
+     listConfigRevisions: async (id) => db.select().from(agentConfigRevisions).where(eq6(agentConfigRevisions.agentId, id)).orderBy(desc(agentConfigRevisions.createdAt)),
+     getConfigRevision: async (id, revisionId) => db.select().from(agentConfigRevisions).where(and6(eq6(agentConfigRevisions.agentId, id), eq6(agentConfigRevisions.id, revisionId))).then((rows) => rows[0] ?? null),
+-    rollbackConfigRevision: async (id, revisionId, actor) => {
++    rollbackConfigRevision: async (id, revisionId, actor, options) => {
+       const revision = await db.select().from(agentConfigRevisions).where(and6(eq6(agentConfigRevisions.agentId, id), eq6(agentConfigRevisions.id, revisionId))).then((rows) => rows[0] ?? null);
+       if (!revision)
+         return null;
+@@ -2222,6 +2222,8 @@ function agentService(db, budgetHooks = {}) {
+       }
+       const patch = configPatchFromSnapshot(revision.afterConfig);
+       return updateAgent(id, patch, {
++        // ryanjdillon/paperclip-linear patch 0003 (DIL-1213): write fence
++        ...options?.expectedConfiguration ? { expectedConfiguration: options.expectedConfiguration } : {},
+         recordRevision: {
+           createdByAgentId: actor.agentId ?? null,
+           createdByUserId: actor.userId ?? null,
 diff --git a/server/dist-runtime/server.mjs b/server/dist-runtime/server.mjs
-index 6158186..16d636f 100644
+index 6158186..27522aa 100644
 --- a/server/dist-runtime/server.mjs
 +++ b/server/dist-runtime/server.mjs
-@@ -51722,6 +51722,49 @@ function agentRoutes(db, options = {}) {
+@@ -51722,6 +51722,95 @@ function agentRoutes(db, options = {}) {
      "env",
      "filesystemSandboxCommand"
    ];
@@ -58,14 +83,60 @@ index 6158186..16d636f 100644
 +    if (req.actor.type !== "agent" || req.actor.agentId !== existing.id)
 +      return;
 +    const existingConfig = asRecord7(existing.adapterConfig) ?? {};
-+    if (nextAdapterType === existing.adapterType && agentHarnessType(existing.adapterType, existingConfig) === agentHarnessType(nextAdapterType, nextConfig))
++    if (nextAdapterType !== existing.adapterType || agentHarnessType(existing.adapterType, existingConfig) !== agentHarnessType(nextAdapterType, nextConfig))
++      throw forbidden("Only an operator can change the adapter or harness of this agent.");
++    if (nextAdapterType !== "paperclip_runner")
 +      return;
-+    throw forbidden("Only an operator can change the adapter or harness of this agent.");
++    const existingEngine = runnerEngine(existingConfig);
++    const nextEngine = runnerEngine(sandboxComparisonBaseline(nextAdapterType, nextConfig));
++    const changedKeys = ["provider", "acpxAgent"].filter((key3) => existingEngine[key3] !== nextEngine[key3]);
++    if (changedKeys.length === 0)
++      return;
++    throw forbidden(`Only an operator can change the runner engine of this agent (${changedKeys.join(", ")}).`);
++  }
++  function runnerEngine(config) {
++    const provider = config.provider ?? "codex";
++    return { provider, acpxAgent: provider === "acpx" ? config.acpxAgent ?? "claude" : void 0 };
++  }
++  const AGENT_PROTECTED_COMMAND_KEYS = ["args", "extraArgs"];
++  function nonCredentialEnv(adapterType, config) {
++    const allowedKeys = LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS[agentHarnessType(adapterType, config)] ?? [];
++    return Object.fromEntries(Object.entries(asRecord7(config.env) ?? {}).filter(([key3, value]) => !(allowedKeys.includes(key3) && isInheritableCredentialReference(value))));
++  }
++  function assertNoAgentCommandSettingMutation(req, existingAdapterType, existingConfig, nextAdapterType, nextConfig) {
++    if (req.actor.type !== "agent")
++      return;
++    const changedKeys = [];
++    if (!isDeepStrictEqual5(nonCredentialEnv(existingAdapterType, existingConfig), nonCredentialEnv(nextAdapterType, nextConfig))) {
++      changedKeys.push("env");
++    }
++    changedKeys.push(...AGENT_PROTECTED_COMMAND_KEYS.filter((key3) => !isDeepStrictEqual5(sandboxSettingValue(existingConfig[key3]), sandboxSettingValue(nextConfig[key3]))));
++    if (changedKeys.length === 0)
++      return;
++    throw forbidden(`Only an operator can change the command settings of this agent (${changedKeys.join(", ")}).`);
++  }
++  function assertNoAgentRunSettingMutation(req, existingAdapterType, existingConfig, nextAdapterType, nextConfig) {
++    const existingBaseline = sandboxComparisonBaseline(existingAdapterType, existingConfig);
++    const nextBaseline = sandboxComparisonBaseline(nextAdapterType, nextConfig);
++    assertNoAgentSandboxSettingMutation(req, existingBaseline, nextBaseline);
++    assertNoAgentCommandSettingMutation(req, existingAdapterType, existingBaseline, nextAdapterType, nextBaseline);
++  }
++  function agentWriteFence(req, existing) {
++    if (req.actor.type !== "agent")
++      return {};
++    return {
++      expectedConfiguration: structuredClone({
++        adapterType: existing.adapterType,
++        adapterConfig: existing.adapterConfig,
++        runtimeConfig: existing.runtimeConfig,
++        defaultEnvironmentId: existing.defaultEnvironmentId
++      })
++    };
 +  }
    const LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS = {
      ...INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS,
      gemini_local: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-@@ -51758,6 +51801,19 @@ function agentRoutes(db, options = {}) {
+@@ -51758,6 +51847,19 @@ function agentRoutes(db, options = {}) {
        return;
      throw forbidden(`Agent keys cannot configure host-executed local adapter settings (${changedKeys.join(", ")}).`);
    }
@@ -85,12 +156,20 @@ index 6158186..16d636f 100644
    function summarizeAgentUpdateDetails(patch) {
      const changedTopLevelKeys = Object.keys(patch).sort();
      const details = { changedTopLevelKeys };
-@@ -52980,6 +53036,12 @@ function agentRoutes(db, options = {}) {
+@@ -52958,6 +53060,7 @@ function agentRoutes(db, options = {}) {
+     const existing = await getAccessibleResource(req, res, svc.getById(id4), "Agent not found");
+     if (!existing)
+       return;
++    const writeFence = agentWriteFence(req, existing);
+     await assertCanUpdateAgent(req, existing);
+     const revision = await svc.getConfigRevision(id4, revisionId);
+     if (!revision) {
+@@ -52980,6 +53083,12 @@ function agentRoutes(db, options = {}) {
        throw forbidden("Only an operator can configure Runner homeMode.");
      assertNoAgentLocalAdapterHostCommandMutation(req, rollbackAdapterType, rollbackAdapterConfig);
      assertNoAgentProcessAdapterMutation(req, rollbackAdapterType, true);
 +    if (req.actor.type === "agent" && req.actor.agentId === existing.id) {
-+      assertNoAgentSandboxSettingMutation(req, sandboxComparisonBaseline(existing.adapterType, asRecord7(existing.adapterConfig) ?? {}), sandboxComparisonBaseline(rollbackAdapterType, rollbackAdapterConfig));
++      assertNoAgentRunSettingMutation(req, existing.adapterType, asRecord7(existing.adapterConfig) ?? {}, rollbackAdapterType, rollbackAdapterConfig);
 +    }
 +    assertNoAgentAdapterSwitch(req, existing, rollbackAdapterType, rollbackAdapterConfig);
 +    const rollbackEnvironmentId = typeof rollbackConfig.defaultEnvironmentId === "string" ? rollbackConfig.defaultEnvironmentId : null;
@@ -98,22 +177,47 @@ index 6158186..16d636f 100644
      assertExternalInstructionsAdmin(req, existing);
      assertExternalInstructionsAdmin(req, {
        ...existing,
-@@ -54125,6 +54187,10 @@ function agentRoutes(db, options = {}) {
+@@ -52992,7 +53101,7 @@ function agentRoutes(db, options = {}) {
+     const updated = await svc.rollbackConfigRevision(id4, revisionId, {
+       agentId: actor2.agentId,
+       userId: actor2.actorType === "user" ? actor2.actorId : null
+-    });
++    }, writeFence);
+     if (!updated) {
+       res.status(404).json({ error: "Revision not found" });
+       return;
+@@ -53994,6 +54103,7 @@ function agentRoutes(db, options = {}) {
+     const existing = await getAccessibleResource(req, res, svc.getById(id4), "Agent not found");
+     if (!existing)
+       return;
++    const writeFence = agentWriteFence(req, existing);
+     if (hasOwn3(req.body, "permissions")) {
+       res.status(422).json({ error: "Use /api/agents/:id/permissions for permission changes" });
+       return;
+@@ -54125,6 +54235,10 @@ function agentRoutes(db, options = {}) {
        if (changingAdapterType || requestedAdapterConfig) {
          assertNoAgentLocalAdapterHostCommandMutation(req, requestedAdapterType, changingAdapterType ? rawEffectiveAdapterConfig : requestedAdapterConfig ?? {}, false, rawEffectiveAdapterConfig);
        }
 +      if (req.actor.type === "agent" && req.actor.agentId === existing.id) {
-+        assertNoAgentSandboxSettingMutation(req, sandboxComparisonBaseline(existing.adapterType, existingAdapterConfig), sandboxComparisonBaseline(requestedAdapterType, rawEffectiveAdapterConfig));
++        assertNoAgentRunSettingMutation(req, existing.adapterType, existingAdapterConfig, requestedAdapterType, rawEffectiveAdapterConfig);
 +      }
 +      assertNoAgentAdapterSwitch(req, existing, requestedAdapterType, rawEffectiveAdapterConfig);
        const existingRunnerProvider = existing.adapterType === "paperclip_runner" ? existingAdapterConfig.provider : void 0;
        if (!changingAdapterType && requestedAdapterType === "paperclip_runner" && rawEffectiveAdapterConfig.provider !== existingRunnerProvider && (["openai_dot", "muse"].includes(String(rawEffectiveAdapterConfig.provider)) || ["openai_dot", "muse"].includes(String(existingRunnerProvider)))) {
          await assertSelectableAdapterType(requestedAdapterType, rawEffectiveAdapterConfig, existing.companyId);
-@@ -54145,6 +54211,7 @@ function agentRoutes(db, options = {}) {
+@@ -54145,6 +54259,7 @@ function agentRoutes(db, options = {}) {
          adapterConfig: patchData.adapterConfig
        });
      }
-+    await assertCanSetOwnDefaultEnvironment(req, existing, hasOwn3(patchData, "defaultEnvironmentId"));
++    await assertCanSetOwnDefaultEnvironment(req, existing, hasOwn3(patchData, "defaultEnvironmentId") && (patchData.defaultEnvironmentId ?? null) !== (existing.defaultEnvironmentId ?? null));
      const nextAiConfig = patchData.adapterConfig ?? existing.adapterConfig;
      if (existing.runtimeConfig.aiConnection && requestedRuntimeConfig && !requestedRuntimeConfig.aiConnection && !isAgentSetupDraft(existing)) {
        const existingBinding = aiRuntimeConnectionBindingSchema.safeParse(existing.runtimeConfig.aiConnection).data;
+@@ -54207,6 +54322,7 @@ function agentRoutes(db, options = {}) {
+         runtimeConfig: existing.runtimeConfig,
+         defaultEnvironmentId: existing.defaultEnvironmentId
+       } } : {},
++      ...writeFence,
+       recordRevision: {
+         createdByAgentId: actor2.agentId,
+         createdByUserId: actor2.actorType === "user" ? actor2.actorId : null,
