@@ -7,11 +7,12 @@ Applies in /app to the esbuild runtime bundle that the image runs
 changes server.mjs. SHA256SUMS pins the unpatched files.
 When an agent key edits its own record (PATCH /api/agents/:id or a
 configuration rollback): a change to a sandbox or permission key, to a
-non-credential env entry, args or extraArgs, to the adapter, harness
-or runner engine returns 403, and a change of defaultEnvironmentId
-needs the agents:configure change grant. A PATCH or rollback from any
-agent sends the read configuration as expectedConfiguration (write
-fence); the rollback service passes it to the save.
+non-credential env entry, args or extraArgs (an empty list counts as
+unset), to the adapter, harness or runner engine returns 403, and a
+change of defaultEnvironmentId needs the agents:configure change grant.
+A PATCH or rollback from any agent sends the read configuration as
+expectedConfiguration (write fence); the rollback service passes it to
+the save.
 Source form and tests: patches/upstream/0003-agent-self-edit-keys.patch.
 
 diff --git a/server/dist-runtime/chunk-3B7G6QJJ.mjs b/server/dist-runtime/chunk-3B7G6QJJ.mjs
@@ -37,10 +38,10 @@ index ee212cc..c521fb1 100644
            createdByAgentId: actor.agentId ?? null,
            createdByUserId: actor.userId ?? null,
 diff --git a/server/dist-runtime/server.mjs b/server/dist-runtime/server.mjs
-index 6158186..27522aa 100644
+index 6158186..71c8268 100644
 --- a/server/dist-runtime/server.mjs
 +++ b/server/dist-runtime/server.mjs
-@@ -51722,6 +51722,95 @@ function agentRoutes(db, options = {}) {
+@@ -51722,6 +51722,98 @@ function agentRoutes(db, options = {}) {
      "env",
      "filesystemSandboxCommand"
    ];
@@ -99,6 +100,9 @@ index 6158186..27522aa 100644
 +    return { provider, acpxAgent: provider === "acpx" ? config.acpxAgent ?? "claude" : void 0 };
 +  }
 +  const AGENT_PROTECTED_COMMAND_KEYS = ["args", "extraArgs"];
++  function commandSettingValue(value) {
++    return Array.isArray(value) && value.length === 0 ? void 0 : sandboxSettingValue(value);
++  }
 +  function nonCredentialEnv(adapterType, config) {
 +    const allowedKeys = LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS[agentHarnessType(adapterType, config)] ?? [];
 +    return Object.fromEntries(Object.entries(asRecord7(config.env) ?? {}).filter(([key3, value]) => !(allowedKeys.includes(key3) && isInheritableCredentialReference(value))));
@@ -110,7 +114,7 @@ index 6158186..27522aa 100644
 +    if (!isDeepStrictEqual5(nonCredentialEnv(existingAdapterType, existingConfig), nonCredentialEnv(nextAdapterType, nextConfig))) {
 +      changedKeys.push("env");
 +    }
-+    changedKeys.push(...AGENT_PROTECTED_COMMAND_KEYS.filter((key3) => !isDeepStrictEqual5(sandboxSettingValue(existingConfig[key3]), sandboxSettingValue(nextConfig[key3]))));
++    changedKeys.push(...AGENT_PROTECTED_COMMAND_KEYS.filter((key3) => !isDeepStrictEqual5(commandSettingValue(existingConfig[key3]), commandSettingValue(nextConfig[key3]))));
 +    if (changedKeys.length === 0)
 +      return;
 +    throw forbidden(`Only an operator can change the command settings of this agent (${changedKeys.join(", ")}).`);
@@ -136,7 +140,7 @@ index 6158186..27522aa 100644
    const LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS = {
      ...INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS,
      gemini_local: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-@@ -51758,6 +51847,19 @@ function agentRoutes(db, options = {}) {
+@@ -51758,6 +51850,19 @@ function agentRoutes(db, options = {}) {
        return;
      throw forbidden(`Agent keys cannot configure host-executed local adapter settings (${changedKeys.join(", ")}).`);
    }
@@ -156,7 +160,7 @@ index 6158186..27522aa 100644
    function summarizeAgentUpdateDetails(patch) {
      const changedTopLevelKeys = Object.keys(patch).sort();
      const details = { changedTopLevelKeys };
-@@ -52958,6 +53060,7 @@ function agentRoutes(db, options = {}) {
+@@ -52958,6 +53063,7 @@ function agentRoutes(db, options = {}) {
      const existing = await getAccessibleResource(req, res, svc.getById(id4), "Agent not found");
      if (!existing)
        return;
@@ -164,7 +168,7 @@ index 6158186..27522aa 100644
      await assertCanUpdateAgent(req, existing);
      const revision = await svc.getConfigRevision(id4, revisionId);
      if (!revision) {
-@@ -52980,6 +53083,12 @@ function agentRoutes(db, options = {}) {
+@@ -52980,6 +53086,12 @@ function agentRoutes(db, options = {}) {
        throw forbidden("Only an operator can configure Runner homeMode.");
      assertNoAgentLocalAdapterHostCommandMutation(req, rollbackAdapterType, rollbackAdapterConfig);
      assertNoAgentProcessAdapterMutation(req, rollbackAdapterType, true);
@@ -177,7 +181,7 @@ index 6158186..27522aa 100644
      assertExternalInstructionsAdmin(req, existing);
      assertExternalInstructionsAdmin(req, {
        ...existing,
-@@ -52992,7 +53101,7 @@ function agentRoutes(db, options = {}) {
+@@ -52992,7 +53104,7 @@ function agentRoutes(db, options = {}) {
      const updated = await svc.rollbackConfigRevision(id4, revisionId, {
        agentId: actor2.agentId,
        userId: actor2.actorType === "user" ? actor2.actorId : null
@@ -186,7 +190,7 @@ index 6158186..27522aa 100644
      if (!updated) {
        res.status(404).json({ error: "Revision not found" });
        return;
-@@ -53994,6 +54103,7 @@ function agentRoutes(db, options = {}) {
+@@ -53994,6 +54106,7 @@ function agentRoutes(db, options = {}) {
      const existing = await getAccessibleResource(req, res, svc.getById(id4), "Agent not found");
      if (!existing)
        return;
@@ -194,7 +198,7 @@ index 6158186..27522aa 100644
      if (hasOwn3(req.body, "permissions")) {
        res.status(422).json({ error: "Use /api/agents/:id/permissions for permission changes" });
        return;
-@@ -54125,6 +54235,10 @@ function agentRoutes(db, options = {}) {
+@@ -54125,6 +54238,10 @@ function agentRoutes(db, options = {}) {
        if (changingAdapterType || requestedAdapterConfig) {
          assertNoAgentLocalAdapterHostCommandMutation(req, requestedAdapterType, changingAdapterType ? rawEffectiveAdapterConfig : requestedAdapterConfig ?? {}, false, rawEffectiveAdapterConfig);
        }
@@ -205,7 +209,7 @@ index 6158186..27522aa 100644
        const existingRunnerProvider = existing.adapterType === "paperclip_runner" ? existingAdapterConfig.provider : void 0;
        if (!changingAdapterType && requestedAdapterType === "paperclip_runner" && rawEffectiveAdapterConfig.provider !== existingRunnerProvider && (["openai_dot", "muse"].includes(String(rawEffectiveAdapterConfig.provider)) || ["openai_dot", "muse"].includes(String(existingRunnerProvider)))) {
          await assertSelectableAdapterType(requestedAdapterType, rawEffectiveAdapterConfig, existing.companyId);
-@@ -54145,6 +54259,7 @@ function agentRoutes(db, options = {}) {
+@@ -54145,6 +54262,7 @@ function agentRoutes(db, options = {}) {
          adapterConfig: patchData.adapterConfig
        });
      }
@@ -213,7 +217,7 @@ index 6158186..27522aa 100644
      const nextAiConfig = patchData.adapterConfig ?? existing.adapterConfig;
      if (existing.runtimeConfig.aiConnection && requestedRuntimeConfig && !requestedRuntimeConfig.aiConnection && !isAgentSetupDraft(existing)) {
        const existingBinding = aiRuntimeConnectionBindingSchema.safeParse(existing.runtimeConfig.aiConnection).data;
-@@ -54207,6 +54322,7 @@ function agentRoutes(db, options = {}) {
+@@ -54207,6 +54325,7 @@ function agentRoutes(db, options = {}) {
          runtimeConfig: existing.runtimeConfig,
          defaultEnvironmentId: existing.defaultEnvironmentId
        } } : {},

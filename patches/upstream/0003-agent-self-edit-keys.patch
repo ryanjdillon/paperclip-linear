@@ -1,6 +1,6 @@
-From e9667406abb66cf61617cea81d457d6a2ba06ecb Mon Sep 17 00:00:00 2001
+From 19ac529c6d49098674830f3bb22a3c5451b58c6e Mon Sep 17 00:00:00 2001
 From: ryanjdillon <ryanjamesdillon@gmail.com>
-Date: Wed, 16 Dec 2026 05:36:55 +0100
+Date: Wed, 16 Dec 2026 05:47:30 +0100
 Subject: [PATCH] fix(agents): keep an agent key from changing its own run
  settings
 
@@ -15,7 +15,8 @@ or a configuration rollback:
   route compares the stored and the next value after create defaults,
   and treats null and "" as unset;
 - an add, change or removal of an env entry that is not a credential
-  reference, or a change of args or extraArgs, returns 403;
+  reference, or a change of args or extraArgs, returns 403. An empty
+  argument list counts as unset;
 - a change of adapterType or of the runner harness returns 403, and
   for paperclip_runner a change of the stored runner engine (provider,
   or acpxAgent for acpx) returns 403;
@@ -28,19 +29,19 @@ after the read. Board users are not affected; other agents get only
 the write fence. The profile change grant fix of #23161 is not in this
 backport.
 ---
- docs/api/agents.md                            |  38 ++
- .../agent-permissions-routes.test.ts          | 532 ++++++++++++++++++
+ docs/api/agents.md                            |  40 ++
+ .../agent-permissions-routes.test.ts          | 549 ++++++++++++++++++
  .../src/__tests__/agent-write-fence.test.ts   |  89 +++
- server/src/routes/agents.ts                   | 178 +++++-
+ server/src/routes/agents.ts                   | 183 +++++-
  server/src/services/agents.ts                 |   3 +
- 5 files changed, 839 insertions(+), 1 deletion(-)
+ 5 files changed, 863 insertions(+), 1 deletion(-)
  create mode 100644 server/src/__tests__/agent-write-fence.test.ts
 
 diff --git a/docs/api/agents.md b/docs/api/agents.md
-index e50ac47951..a5351e653a 100644
+index e50ac47951..0213d9124c 100644
 --- a/docs/api/agents.md
 +++ b/docs/api/agents.md
-@@ -77,6 +77,39 @@ PATCH /api/agents/{agentId}
+@@ -77,6 +77,41 @@ PATCH /api/agents/{agentId}
  }
  ```
 
@@ -61,9 +62,11 @@ index e50ac47951..a5351e653a 100644
 +  value, or `null` or `""` for a key that is not set, is not a change.
 +- Adds, changes or removes an `adapterConfig.env` entry that is not a
 +  credential reference, or changes `adapterConfig.args` or
-+  `adapterConfig.extraArgs`. A change to a credential reference (a
-+  `secret_ref` or `user_secret_ref` for a credential key of the harness) is
-+  allowed.
++  `adapterConfig.extraArgs`. An empty `args` or `extraArgs` list counts as
++  unset. A change to a credential reference (a `secret_ref` or
++  `user_secret_ref` for a credential key of the harness) is allowed only
++  when the stored `env` holds credential references and nothing else: the
++  request replaces the whole `env`, so it would drop the other entries.
 +- Changes `adapterType` or the runner harness, or, for `paperclip_runner`,
 +  the runner engine (`provider`, or `acpxAgent` for `acpx`).
 +- Changes `defaultEnvironmentId`, and the agent has no `agents:configure`
@@ -80,7 +83,7 @@ index e50ac47951..a5351e653a 100644
  ## Pause Agent
 
  ```
-@@ -154,3 +187,8 @@ POST /api/agents/{agentId}/config-revisions/{revisionId}/rollback
+@@ -154,3 +189,8 @@ POST /api/agents/{agentId}/config-revisions/{revisionId}/rollback
  ```
 
  View and roll back agent configuration changes.
@@ -90,10 +93,10 @@ index e50ac47951..a5351e653a 100644
 +engine, and needs the `agents:configure` grant to change its environment. See
 +[Settings an agent cannot change on its own record](#settings-an-agent-cannot-change-on-its-own-record).
 diff --git a/server/src/__tests__/agent-permissions-routes.test.ts b/server/src/__tests__/agent-permissions-routes.test.ts
-index 555bc23ccd..ec281e043b 100644
+index 555bc23ccd..f5d8fcd652 100644
 --- a/server/src/__tests__/agent-permissions-routes.test.ts
 +++ b/server/src/__tests__/agent-permissions-routes.test.ts
-@@ -1179,6 +1179,538 @@ describe("agent permission routes", () => {
+@@ -1179,6 +1179,555 @@ describe("agent permission routes", () => {
      expect(mockAgentService.rollbackConfigRevision).toHaveBeenCalledOnce();
    });
 
@@ -346,6 +349,23 @@ index 555bc23ccd..ec281e043b 100644
 +      it("allows an agent to change only a credential reference in env", async () => {
 +        useExisting({ model: "claude-sonnet-4-5", env: { ANTHROPIC_API_KEY: secretRef } });
 +        const res = await patchAgent(agentActor, { adapterConfig: { env: { ANTHROPIC_API_KEY: otherSecretRef } } });
++
++        expect(res.status, JSON.stringify(res.body)).toBe(200);
++        expect(mockAgentService.update).toHaveBeenCalledOnce();
++      });
++
++      it("blocks an agent that sends only a credential reference over a mixed env", async () => {
++        useExisting({ model: "claude-sonnet-4-5", env: { FOO: "bar", ANTHROPIC_API_KEY: secretRef } });
++        const res = await patchAgent(agentActor, { adapterConfig: { env: { ANTHROPIC_API_KEY: otherSecretRef } } });
++
++        expect(res.status, JSON.stringify(res.body)).toBe(403);
++        expect(res.body.error).toContain("command settings of this agent (env)");
++        expect(mockAgentService.update).not.toHaveBeenCalled();
++      });
++
++      it.each(["args", "extraArgs"])("allows an agent to drop an empty stored %s", async (key) => {
++        useExisting({ model: "claude-sonnet-4-5", [key]: [] });
++        const res = await patchAgent(agentActor, { adapterConfig: { model: "claude-opus-4-1" }, replaceAdapterConfig: true });
 +
 +        expect(res.status, JSON.stringify(res.body)).toBe(200);
 +        expect(mockAgentService.update).toHaveBeenCalledOnce();
@@ -728,7 +748,7 @@ index 0000000000..e4a9df8630
 +  });
 +});
 diff --git a/server/src/routes/agents.ts b/server/src/routes/agents.ts
-index e95253f8cb..d5718bf16f 100644
+index e95253f8cb..6d23416f8f 100644
 --- a/server/src/routes/agents.ts
 +++ b/server/src/routes/agents.ts
 @@ -5,6 +5,7 @@ import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-
@@ -761,7 +781,7 @@ index e95253f8cb..d5718bf16f 100644
  function requireAgentSkillAssignmentMode(req: Request, _res: Response, next: NextFunction) {
    if (!AGENT_SKILL_ASSIGNMENT_MODES.includes(req.body?.mode)) {
      throw unprocessable(
-@@ -2682,6 +2698,120 @@ export function agentRoutes(
+@@ -2682,6 +2698,125 @@ export function agentRoutes(
      "filesystemSandboxCommand",
    ] as const;
 
@@ -838,6 +858,11 @@ index e95253f8cb..d5718bf16f 100644
 +  }
 +  const AGENT_PROTECTED_COMMAND_KEYS = ["args", "extraArgs"] as const;
 +
++  // An empty argument list adds no arguments, so it counts as unset.
++  function commandSettingValue(value: unknown) {
++    return Array.isArray(value) && value.length === 0 ? undefined : sandboxSettingValue(value);
++  }
++
 +  // The env entries that are not credential references, with the rule of
 +  // containsOnlyLocalAdapterCredentialRefs.
 +  function nonCredentialEnv(adapterType: string, config: Record<string, unknown>) {
@@ -860,7 +885,7 @@ index e95253f8cb..d5718bf16f 100644
 +      changedKeys.push("env");
 +    }
 +    changedKeys.push(...AGENT_PROTECTED_COMMAND_KEYS.filter((key) =>
-+      !isDeepStrictEqual(sandboxSettingValue(existingConfig[key]), sandboxSettingValue(nextConfig[key])),
++      !isDeepStrictEqual(commandSettingValue(existingConfig[key]), commandSettingValue(nextConfig[key])),
 +    ));
 +    if (changedKeys.length === 0) return;
 +    throw forbidden(`Only an operator can change the command settings of this agent (${changedKeys.join(", ")}).`);
@@ -882,7 +907,7 @@ index e95253f8cb..d5718bf16f 100644
    const LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS: Record<string, readonly string[]> = {
      ...INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS,
      gemini_local: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-@@ -2732,6 +2862,25 @@ export function agentRoutes(
+@@ -2732,6 +2867,25 @@ export function agentRoutes(
      );
    }
 
@@ -908,7 +933,7 @@ index e95253f8cb..d5718bf16f 100644
    function summarizeAgentUpdateDetails(patch: Record<string, unknown>) {
      const changedTopLevelKeys = Object.keys(patch).sort();
      const details: Record<string, unknown> = { changedTopLevelKeys };
-@@ -4304,6 +4453,7 @@ export function agentRoutes(
+@@ -4304,6 +4458,7 @@ export function agentRoutes(
      const revisionId = req.params.revisionId as string;
      const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
      if (!existing) return;
@@ -916,7 +941,7 @@ index e95253f8cb..d5718bf16f 100644
      await assertCanUpdateAgent(req, existing);
 
      const revision = await svc.getConfigRevision(id, revisionId);
-@@ -4341,6 +4491,18 @@ export function agentRoutes(
+@@ -4341,6 +4496,18 @@ export function agentRoutes(
        rollbackAdapterType,
        true,
      );
@@ -935,7 +960,7 @@ index e95253f8cb..d5718bf16f 100644
      assertExternalInstructionsAdmin(req, existing);
      assertExternalInstructionsAdmin(req, {
        ...existing,
-@@ -4361,7 +4523,7 @@ export function agentRoutes(
+@@ -4361,7 +4528,7 @@ export function agentRoutes(
      const updated = await svc.rollbackConfigRevision(id, revisionId, {
        agentId: actor.agentId,
        userId: actor.actorType === "user" ? actor.actorId : null,
@@ -944,7 +969,7 @@ index e95253f8cb..d5718bf16f 100644
      if (!updated) {
        res.status(404).json({ error: "Revision not found" });
        return;
-@@ -5523,6 +5685,7 @@ export function agentRoutes(
+@@ -5523,6 +5690,7 @@ export function agentRoutes(
      const id = req.params.id as string;
      const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
      if (!existing) return;
@@ -952,7 +977,7 @@ index e95253f8cb..d5718bf16f 100644
 
      if (hasOwn(req.body as object, "permissions")) {
        res.status(422).json({ error: "Use /api/agents/:id/permissions for permission changes" });
-@@ -5696,6 +5859,16 @@ export function agentRoutes(
+@@ -5696,6 +5864,16 @@ export function agentRoutes(
            rawEffectiveAdapterConfig,
          );
        }
@@ -969,7 +994,7 @@ index e95253f8cb..d5718bf16f 100644
        const existingRunnerProvider =
          existing.adapterType === "paperclip_runner"
            ? existingAdapterConfig.provider
-@@ -5740,6 +5913,8 @@ export function agentRoutes(
+@@ -5740,6 +5918,8 @@ export function agentRoutes(
          adapterConfig: patchData.adapterConfig,
        });
      }
@@ -978,7 +1003,7 @@ index e95253f8cb..d5718bf16f 100644
      const nextAiConfig = (patchData.adapterConfig ?? existing.adapterConfig) as Record<string, unknown>;
      if (existing.runtimeConfig.aiConnection && requestedRuntimeConfig && !requestedRuntimeConfig.aiConnection
        && !isAgentSetupDraft(existing)) {
-@@ -5817,6 +5992,7 @@ export function agentRoutes(
+@@ -5817,6 +5997,7 @@ export function agentRoutes(
          adapterType: existing.adapterType, adapterConfig: existing.adapterConfig,
          runtimeConfig: existing.runtimeConfig, defaultEnvironmentId: existing.defaultEnvironmentId,
        } } : {}),
