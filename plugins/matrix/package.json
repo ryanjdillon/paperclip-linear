@@ -22,8 +22,8 @@
   },
   "keywords": ["paperclip", "plugin", "connector", "matrix"],
   "devDependencies": {
-    "@paperclipai/plugin-sdk": "2026.1117.0",
-    "@paperclipai/shared": "2026.1117.0",
+    "@paperclipai/plugin-sdk": "2026.1214.0",
+    "@paperclipai/shared": "2026.1214.0",
     "@ryanjdillon/paperclip-shared": "workspace:*",
     "@types/node": "^24.0.0",
     "esbuild": "^0.28.2",
