@@ -8,7 +8,7 @@
 
 # The build stage runs on the build machine's own architecture: its output is
 # plain JavaScript, so the final multi-arch image needs no emulation.
-FROM --platform=$BUILDPLATFORM node:24-bookworm-slim@sha256:0998f9a7af5bba96fb32e2aeafde650a625012cb194a57e7f3939bf3e592721f AS build
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS build
 WORKDIR /src
 RUN corepack enable
 # The workspace manifests first, so the install layer is cached until a
@@ -48,4 +48,4 @@ COPY --from=build /src/plugins/matrix/dist /opt/paperclip-plugins/paperclip-matr
 # The SSH sandbox provider (github.com/ryanjdillon/paperclip-image, sandbox-ssh/):
 # the environment driver that runs sandbox agents, such as gemini_local over
 # ACP, on an SSH server. Its image holds only /package.json and /dist.
-COPY --from=ghcr.io/ryanjdillon/paperclip-sandbox-ssh@sha256:e08b88c85c4ff3d5fb940068df6f87ea7c502e2813c8767e628da9d33f628d64 / /opt/paperclip-plugins/sandbox-ssh/
+COPY --from=ghcr.io/ryanjdillon/paperclip-sandbox-ssh@sha256:b1ee1780254cb9788ea652e9a6a46ecbc7ff98eb938cc51c624e715e836e031b / /opt/paperclip-plugins/sandbox-ssh/
