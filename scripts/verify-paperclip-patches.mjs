@@ -14,6 +14,10 @@
 //   to change its own defaultEnvironmentId, on PATCH /api/agents/:id and on
 //   configuration rollback; an agent's write carries the write fence
 //   (patch 0003).
+// - gemini_local fails a turn that ends with Antigravity's usage limit text
+//   as provider_quota, through the shared ACP engine; pi_local maps a 429
+//   rate limit to a retryable transient failure and only a billing quota
+//   error to provider_quota (patch 0004).
 import { readFile, readdir } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
@@ -441,5 +445,113 @@ ${rollbackChecks.text}
   }
 }
 
-console.log("paperclip patches: verified issues.answerQuestions, the bridge labels route and the agent self-edit checks");
+// Provider errors (patch 0004): lift the helpers out of their chunks and
+// call them, and check that the engine, gemini_local and pi_local call them
+// where the patch puts them.
+{
+  function block(text, name, file) {
+    const begin = `// ryanjdillon/paperclip-linear patch 0004 (DIL-1174) begin: ${name}\n`;
+    const end = `// ryanjdillon/paperclip-linear patch 0004 (DIL-1174) end: ${name}\n`;
+    const start = text.indexOf(begin);
+    assert.notEqual(start, -1, `${file} has no patch 0004 ${name}: rebase patch 0004`);
+    const stop = text.indexOf(end, start);
+    assert.notEqual(stop, -1, `${file} has no end of patch 0004 ${name}`);
+    return text.slice(start, stop);
+  }
+  function within(text, startMarker, endMarker, what) {
+    const start = text.indexOf(startMarker);
+    assert.notEqual(start, -1, `the bundle has no ${what}: rebase patch 0004`);
+    const end = text.indexOf(endMarker, start + startMarker.length);
+    assert.notEqual(end, -1, `cannot find the end of ${what}: rebase patch 0004`);
+    return text.slice(start, end);
+  }
+
+  const engineFile = await findRuntimeFile("function classifyCompletedAcpxTurn(");
+  const engine = await readFile(engineFile, "utf8");
+  const adaptersFile = await findRuntimeFile("function classifyAgyCompletedTurn(");
+  const adapters = await readFile(adaptersFile, "utf8");
+  const classifyCompletedAcpxTurn = new Function(`${block(engine, "classifyCompletedAcpxTurn", engineFile)}\nreturn classifyCompletedAcpxTurn;`)();
+  const classifyAgyCompletedTurn = new Function(`${block(adapters, "classifyAgyCompletedTurn", adaptersFile)}\nreturn classifyAgyCompletedTurn;`)();
+  const classifyPiProviderError = new Function(`${block(adapters, "classifyPiProviderError", adaptersFile)}\nreturn classifyPiProviderError;`)();
+
+  // agy: the exact text of quota_errors.py, in its three forms.
+  const now = new Date("2026-12-30T12:00:00.000Z");
+  const header = "Usage Limit Reached\n\nYou have reached your current quota for this period.";
+  const quota = (text) => classifyAgyCompletedTurn({ finalOutputText: text }, now);
+  assert.deepEqual(quota(`${header} Your limit will reset in 4 days, 23 hours.`), {
+    errorCode: "provider_quota", errorFamily: "provider_quota", retryNotBefore: "2027-01-04T12:00:00.000Z",
+    message: "Antigravity: Usage Limit Reached You have reached your current quota for this period. Your limit will reset in 4 days, 23 hours.",
+  }, "the agy usage limit with a reset delay");
+  assert.equal(quota(`${header} Your limit will reset in 1 day, 5 minutes.`).retryNotBefore, "2026-12-31T12:06:00.000Z");
+  assert.equal(quota(`${header} Your limit will reset in 1 second.`).retryNotBefore, "2026-12-30T12:00:02.000Z");
+  assert.equal(quota(`${header} Your limit will reset on Jan 2, 2027 07:30 UTC.`).retryNotBefore, "2027-01-02T07:31:00.000Z");
+  assert.equal(quota(`\n${header}\n`).errorCode, "provider_quota", "the agy usage limit with no reset time");
+  assert.ok(!("retryNotBefore" in quota(header)), "a reset time without one in the text");
+  assert.ok(!("retryNotBefore" in quota(`${header} Your limit will reset on Feb 31, 2027 07:30 UTC.`)), "a reset date that does not exist");
+  for (const text of [
+    `I got this: ${header}`,
+    `${header} Your limit will reset in 4 days. I will try again then.`,
+    `${header} Your limit will reset soon.`,
+    "Usage Limit Reached",
+    "**Usage Limit Reached**\n\nYou have reached your current quota for this period.",
+    "",
+  ]) {
+    assert.equal(quota(text), null, `classifyAgyCompletedTurn matched ${JSON.stringify(text)}`);
+  }
+  assert.equal(classifyAgyCompletedTurn({}, now), null);
+
+  // The engine fails only a completed turn, and only on the classifier's word.
+  const completed = { status: "completed", stopReason: "end_turn" };
+  const failure = classifyCompletedAcpxTurn(classifyAgyCompletedTurn, completed, `${header} Your limit will reset in 2 hours.`, now);
+  assert.equal(failure.terminal.status, "failed");
+  assert.ok(failure.terminal.error instanceof Error && failure.terminal.error.message.startsWith("Antigravity: Usage Limit Reached"));
+  assert.deepEqual(failure.classification, { errorCode: "provider_quota", errorFamily: "provider_quota", retryNotBefore: "2026-12-30T15:00:00.000Z" });
+  assert.equal(classifyCompletedAcpxTurn(classifyAgyCompletedTurn, completed, null, now), null, "a turn with a tool call after the text");
+  assert.equal(classifyCompletedAcpxTurn(classifyAgyCompletedTurn, { status: "failed", error: new Error("x") }, header, now), null, "a failed turn");
+  assert.equal(classifyCompletedAcpxTurn(classifyAgyCompletedTurn, { status: "cancelled" }, header, now), null, "a cancelled turn");
+  assert.equal(classifyCompletedAcpxTurn(undefined, completed, header, now), null, "an adapter with no classifier");
+  assert.equal(classifyCompletedAcpxTurn(classifyAgyCompletedTurn, completed, "Done.", now), null, "a normal turn");
+
+  // The engine keeps the last output chunk, forgets it at a tool call, and
+  // classifies before it reads the terminal.
+  const relay = within(engine, "              if (event.type === \"text_delta\" && event.stream !== \"thought\") {\n", "              if (event.type === \"status\" && event.tag === \"usage_update\") {", "the engine's output relay");
+  assert.ok(relay.includes("currentOutputChunk.push(event.text);\n                finalOutputText = event.text;\n"), "the engine does not keep the last output chunk");
+  assert.ok(relay.includes("flushOutputSegment();\n                finalOutputText = null;\n"), "the engine does not forget the output chunk at a tool call");
+  const finalize = within(engine, "        const stepTurnFinalize = async (input) => {\n", "            const timedOut2 = input.timedOut;\n", "the engine's turn finalize");
+  assert.ok(finalize.includes("classifyCompletedAcpxTurn(deps.classifyCompletedTurn, input.terminal, finalOutputText, new Date(now()))"), "the engine does not classify a completed turn");
+  assert.ok(finalize.includes("if (completedTurnFailure) terminalFailureClassification = completedTurnFailure.classification;\n            const terminal = completedTurnFailure?.terminal ?? input.terminal;\n"), "the engine does not use the classified failure");
+  const geminiDefaults = within(adapters, "function withGeminiAcpDefaults(options) {\n", "\n}\n", "withGeminiAcpDefaults");
+  assert.match(geminiDefaults, /classifyCompletedTurn: classifyAgyCompletedTurn,\n\s+\.\.\.options,\n\s+adapterType: "gemini_local",/, "gemini_local does not pass the agy classifier");
+  assert.equal((adapters.match(/classifyCompletedTurn: classifyAgyCompletedTurn/g) ?? []).length, 1, "another adapter passes the agy classifier");
+  assert.equal((engine.match(/deps\.classifyCompletedTurn/g) ?? []).length, 1);
+
+  // pi: a 429 is a retryable rate limit; only a billing quota is provider_quota.
+  const rateLimited = { errorCode: "pi_rate_limited", errorFamily: "transient_upstream" };
+  const providerQuota = { errorCode: "provider_quota", errorFamily: "provider_quota" };
+  for (const [errors, expected] of [
+    [["429 status code (no body)"], rateLimited],
+    [["429 Rate limit exceeded"], rateLimited],
+    [["429 Too many requests: quota of 240 requests per minute exceeded"], rateLimited],
+    [["Rate limit reached for requests"], rateLimited],
+    [["429 You exceeded your current quota, please check your plan and billing details."], providerQuota],
+    [["429 insufficient_quota"], providerQuota],
+    [["402 Payment Required"], providerQuota],
+    [["Insufficient credits"], providerQuota],
+    [["500 Internal server error"], null],
+    [["503 rate limit"], null],
+    [["400 maximum context length exceeded"], null],
+    [["Pi exhausted automatic retries without producing a response."], null],
+    [["429 Rate limit exceeded", "400 bad request"], null],
+    [["400 bad request", "429 status code (no body)"], rateLimited],
+    [[], null],
+    [["   "], null],
+  ]) {
+    assert.deepEqual(classifyPiProviderError(errors), expected, `classifyPiProviderError(${JSON.stringify(errors)})`);
+  }
+  const piResult = within(adapters, "      const fallbackErrorMessage = parsedError || stderrLine || `Pi exited with code ${rawExitCode ?? -1}`;\n", "        usage: {\n", "pi_local's result");
+  assert.ok(piResult.includes("const providerFailure = (effectiveExitCode ?? 0) !== 0 && !attempt2.proc.errorCode ? classifyPiProviderError(attempt2.parsed.errors) : null;"), "pi_local does not classify a failed run's provider error");
+  assert.ok(piResult.includes("errorCode: attempt2.proc.errorCode ?? providerFailure?.errorCode ?? null,\n        ...providerFailure ? { errorFamily: providerFailure.errorFamily } : {},"), "pi_local does not return the classified error");
+}
+
+console.log("paperclip patches: verified issues.answerQuestions, the bridge labels route, the agent self-edit checks and the provider error classification");
 process.exit(0);

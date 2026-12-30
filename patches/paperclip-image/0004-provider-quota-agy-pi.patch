@@ -1,0 +1,189 @@
+Provider quota and rate limit errors of gemini_local (agy) and pi_local (DIL-1174)
+
+Target: ghcr.io/paperclipai/paperclip:2026.1117.0
+  @sha256:bdf38d10544dc6c831e16dc027f23ad586353ef3be1a1b2c6979e63b956aceb1
+Applies in /app to the esbuild runtime bundle that the image runs
+(node server/dist-runtime/index.mjs), after patch 0001, which also
+changes chunk-6AEAELMW.mjs. SHA256SUMS pins the unpatched files.
+- Shared ACP engine (chunk-KBANKB2D.mjs): an adapter can pass
+  classifyCompletedTurn. When the turn completes and the last output text
+  chunk (with no tool call after it) matches, the turn fails with the
+  classified errorCode, errorFamily and retryNotBefore.
+- gemini_local: classifyAgyCompletedTurn matches only the exact usage limit
+  text of Antigravity's ACP server (agy 1.4.3, quota_errors.py) and maps it
+  to provider_quota, with the reset time as retryNotBefore.
+- pi_local: a failed run whose last provider error is a 429 rate limit gets
+  errorCode pi_rate_limited and errorFamily transient_upstream (a bounded
+  retry). Only a 402 or a billing quota error gets provider_quota.
+No source patch in patches/upstream.
+
+diff --git a/server/dist-runtime/chunk-6AEAELMW.mjs b/server/dist-runtime/chunk-6AEAELMW.mjs
+index 122a2ac..4e4c50b 100644
+--- a/server/dist-runtime/chunk-6AEAELMW.mjs
++++ b/server/dist-runtime/chunk-6AEAELMW.mjs
+@@ -46318,9 +46318,52 @@ async function prepareGeminiRemoteManagedHome(input) {
+   }
+   return { stagedRuntime, teardown: registerWorkspaceSyncBack(stagedRuntime) };
+ }
++// ryanjdillon/paperclip-linear patch 0004 (DIL-1174) begin: classifyAgyCompletedTurn
++// Antigravity's ACP server (agy 1.4.3, quota_errors.py) reports an exhausted
++// per-user quota as one agent text chunk and then ends the turn as a
++// success. Match only that exact text, and only as the last output chunk of
++// the turn (classifyCompletedAcpxTurn), so a turn that quotes it earlier is
++// not a failure. The reset time is rounded down to its two largest units or
++// to the minute, so add one of the smallest unit given.
++var AGY_QUOTA_MESSAGE_RE = /^Usage Limit Reached\n\nYou have reached your current quota for this period\.(?: Your limit will reset (?:in (\d+ (?:day|hour|minute|second)s?(?:, \d+ (?:day|hour|minute|second)s?)?)|on (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{1,2}), (\d{4}) (\d{2}):(\d{2}) UTC)\.)?$/;
++var AGY_RESET_UNIT_MS = { day: 864e5, hour: 36e5, minute: 6e4, second: 1e3 };
++var AGY_RESET_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
++function agyQuotaResetAt(match, now) {
++  if (match[1]) {
++    let total = 0;
++    let smallest = 0;
++    for (const [, amount, unit] of match[1].matchAll(/(\d+) (day|hour|minute|second)s?/g)) {
++      smallest = AGY_RESET_UNIT_MS[unit];
++      total += Number(amount) * smallest;
++    }
++    return new Date(now.getTime() + total + smallest);
++  }
++  if (match[2]) {
++    const [year, month, day, hour, minute] = [Number(match[4]), AGY_RESET_MONTHS.indexOf(match[2]), Number(match[3]), Number(match[5]), Number(match[6])];
++    const at = new Date(Date.UTC(year, month, day, hour, minute));
++    if (at.getUTCMonth() !== month || at.getUTCDate() !== day || at.getUTCHours() !== hour || at.getUTCMinutes() !== minute) return null;
++    return new Date(at.getTime() + 6e4);
++  }
++  return null;
++}
++function classifyAgyCompletedTurn(input, now) {
++  const text = typeof input?.finalOutputText === "string" ? input.finalOutputText.trim() : "";
++  const match = AGY_QUOTA_MESSAGE_RE.exec(text);
++  if (!match) return null;
++  const resetAt = agyQuotaResetAt(match, now);
++  return {
++    errorCode: "provider_quota",
++    errorFamily: "provider_quota",
++    ...resetAt ? { retryNotBefore: resetAt.toISOString() } : {},
++    message: `Antigravity: ${text.replace(/\n+/g, " ")}`
++  };
++}
++// ryanjdillon/paperclip-linear patch 0004 (DIL-1174) end: classifyAgyCompletedTurn
+ function withGeminiAcpDefaults(options) {
+   return {
+     prepareRemoteManagedHome: prepareGeminiRemoteManagedHome,
++    // ryanjdillon/paperclip-linear patch 0004 (DIL-1174)
++    classifyCompletedTurn: classifyAgyCompletedTurn,
+     ...options,
+     adapterType: "gemini_local",
+     moduleDir: moduleDir3,
+@@ -56885,6 +56928,26 @@ function isPiUnknownSessionError(stdout, stderr) {
+ ${stderr}`.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).join("\n");
+   return /unknown\s+session|session\s+not\s+found|session\s+.*\s+not\s+found|no\s+session/i.test(haystack);
+ }
++// ryanjdillon/paperclip-linear patch 0004 (DIL-1174) begin: classifyPiProviderError
++// pi prints a provider HTTP error as "<status> <message>" (the OpenAI SDK
++// format), also after its own retries end. A rate limit (429) is a retryable
++// transient failure. Only a billing or plan quota error (402, or OpenAI's
++// insufficient_quota wording) is provider_quota. A 429 that only names a
++// request or token quota per time unit stays a rate limit.
++var PI_BILLING_QUOTA_RE = /insufficient_quota|exceeded your current quota|check your plan and billing|payment required|insufficient (?:credits?|balance|funds)/i;
++function classifyPiProviderError(errors) {
++  const error = [...Array.isArray(errors) ? errors : []].reverse().find((e) => typeof e === "string" && e.trim().length > 0)?.trim();
++  if (!error) return null;
++  const status = /^(\d{3})\b/.exec(error)?.[1] ?? null;
++  if (status === "402" || (status === "429" || status === null) && PI_BILLING_QUOTA_RE.test(error)) {
++    return { errorCode: "provider_quota", errorFamily: "provider_quota" };
++  }
++  if (status === "429" || status === null && /rate.?limit|too many requests/i.test(error)) {
++    return { errorCode: "pi_rate_limited", errorFamily: "transient_upstream" };
++  }
++  return null;
++}
++// ryanjdillon/paperclip-linear patch 0004 (DIL-1174) end: classifyPiProviderError
+ 
+ // ../packages/adapters/pi-local/src/server/stdout-compaction.ts
+ import { performance as performance3 } from "node:perf_hooks";
+@@ -57956,6 +58019,9 @@ The above agent instructions were loaded from ${resolvedInstructionsFilePath}. R
+       const parsedError = attempt2.parsed.errors.find((error) => error.trim().length > 0) ?? "";
+       const effectiveExitCode = (rawExitCode ?? 0) === 0 && parsedError ? 1 : rawExitCode;
+       const fallbackErrorMessage = parsedError || stderrLine || `Pi exited with code ${rawExitCode ?? -1}`;
++      // ryanjdillon/paperclip-linear patch 0004 (DIL-1174): classify a
++      // provider error of a failed run; a transport error code wins.
++      const providerFailure = (effectiveExitCode ?? 0) !== 0 && !attempt2.proc.errorCode ? classifyPiProviderError(attempt2.parsed.errors) : null;
+       return {
+         exitCode: effectiveExitCode,
+         signal: attempt2.proc.signal,
+@@ -57966,7 +58032,8 @@ The above agent instructions were loaded from ${resolvedInstructionsFilePath}. R
+         // Forward the transport-level error code from the run-disposition seam.
+         // A lost duplex control channel surfaces the typed `duplex_channel_lost`
+         // code; every other result carries no code here.
+-        errorCode: attempt2.proc.errorCode ?? null,
++        errorCode: attempt2.proc.errorCode ?? providerFailure?.errorCode ?? null,
++        ...providerFailure ? { errorFamily: providerFailure.errorFamily } : {},
+         usage: {
+           inputTokens: attempt2.parsed.usage.inputTokens,
+           outputTokens: attempt2.parsed.usage.outputTokens,
+diff --git a/server/dist-runtime/chunk-KBANKB2D.mjs b/server/dist-runtime/chunk-KBANKB2D.mjs
+index 92f8611..a1f632a 100644
+--- a/server/dist-runtime/chunk-KBANKB2D.mjs
++++ b/server/dist-runtime/chunk-KBANKB2D.mjs
+@@ -264,6 +264,27 @@ function formatTerminalSessionFailure(message, diagnostic) {
+   if (!diagnostic) return message;
+   return [...new Set([message, diagnostic.title, diagnostic.details].filter(Boolean))].join("\n");
+ }
++// ryanjdillon/paperclip-linear patch 0004 (DIL-1174) begin: classifyCompletedAcpxTurn
++// Some ACP agents end a turn as a success after a provider failure and send
++// the failure only as agent text. An adapter can pass
++// classifyCompletedTurn({ finalOutputText }, now), which returns null or
++// { errorCode, errorFamily?, retryNotBefore?, message }. This turns such a
++// completed turn into a failed one. finalOutputText is the last output text
++// chunk of the turn, and only when no tool call started after it.
++function classifyCompletedAcpxTurn(classify, terminal, finalOutputText, now) {
++  if (typeof classify !== "function" || terminal?.status !== "completed" || typeof finalOutputText !== "string") return null;
++  const classification = classify({ finalOutputText }, now);
++  if (!classification || typeof classification.errorCode !== "string" || typeof classification.message !== "string") return null;
++  return {
++    terminal: { status: "failed", error: new Error(classification.message) },
++    classification: {
++      errorCode: classification.errorCode,
++      ...classification.errorFamily ? { errorFamily: classification.errorFamily } : {},
++      ...classification.retryNotBefore ? { retryNotBefore: classification.retryNotBefore } : {}
++    }
++  };
++}
++// ryanjdillon/paperclip-linear patch 0004 (DIL-1174) end: classifyCompletedAcpxTurn
+ 
+ // ../packages/adapter-utils/src/acpx-engine/ephemeral-session-environment.ts
+ var pendingSaves = /* @__PURE__ */ new Map();
+@@ -3775,6 +3796,9 @@ function createAcpxEngineExecutor(deps = {}) {
+           outputSegments.push(currentOutputChunk.join(""));
+           currentOutputChunk = [];
+         };
++        // ryanjdillon/paperclip-linear patch 0004 (DIL-1174): the last output
++        // text chunk, or null when a tool call started after it.
++        let finalOutputText = null;
+         let eventBreakdown = null;
+         let eventCostUsd = null;
+         let observedUsage = { usageComplete: false };
+@@ -3985,8 +4009,10 @@ function createAcpxEngineExecutor(deps = {}) {
+               }
+               if (event.type === "text_delta" && event.stream !== "thought") {
+                 currentOutputChunk.push(event.text);
++                finalOutputText = event.text;
+               } else if (event.type === "tool_call" && event.tag !== "tool_call_update") {
+                 flushOutputSegment();
++                finalOutputText = null;
+               }
+               if (event.type === "status" && event.tag === "usage_update") {
+                 eventBreakdown = event.breakdown ?? eventBreakdown;
+@@ -4033,7 +4059,11 @@ function createAcpxEngineExecutor(deps = {}) {
+             ...summarizeAcpProcessTerminal(prepared.processSessionBridge?.readTerminalEvidence?.())
+           };
+           if (input.kind === "terminal") {
+-            const terminal = input.terminal;
++            // ryanjdillon/paperclip-linear patch 0004 (DIL-1174): fail a
++            // completed turn that the adapter classifies as a failure.
++            const completedTurnFailure = !input.timedOut && stalledTool === null ? classifyCompletedAcpxTurn(deps.classifyCompletedTurn, input.terminal, finalOutputText, new Date(now())) : null;
++            if (completedTurnFailure) terminalFailureClassification = completedTurnFailure.classification;
++            const terminal = completedTurnFailure?.terminal ?? input.terminal;
+             const timedOut2 = input.timedOut;
+             let duplexLossReason = null;
+             const disposition = prepared.paperclipBridge?.settleRunDisposition?.() ?? null;
