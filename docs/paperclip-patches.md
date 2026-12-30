@@ -73,6 +73,48 @@ Current patches:
     agent can still change that agent's sandbox, command, adapter and
     environment settings (only the write fence applies). An agent that can
     create or hire agents can give a new agent any sandbox settings.
+- `0004-provider-quota-agy-pi` (DIL-1174): provider errors of
+  `gemini_local` (Antigravity) and `pi_local` get the error family that
+  Paperclip's retry logic reads, as `claude_local` does.
+  - The shared ACP engine (the `acpx` engine of `gemini_local` and of the
+    Claude and Codex ACP lanes) accepts an adapter option
+    `classifyCompletedTurn({ finalOutputText }, now)`. When a turn completes
+    and the option returns a failure, the run fails with its `errorCode`,
+    `errorFamily` and `retryNotBefore`. `finalOutputText` is the last output
+    text chunk of the turn, and is null when a tool call started after it.
+    Only `gemini_local` passes the option.
+  - Antigravity's ACP server (agy 1.4.3, `quota_errors.py`) reports an
+    exhausted quota as one agent text chunk, "Usage Limit Reached", "You
+    have reached your current quota for this period." and an optional
+    "Your limit will reset in 4 days, 23 hours." or "... on Jan 2, 2027
+    07:30 UTC.", and then ends the turn as a success. The `gemini_local`
+    classifier matches only that exact text, as the whole last chunk, and
+    returns `provider_quota` with the reset time as `retryNotBefore`. agy
+    rounds the time down, so the patch adds one of the smallest unit given.
+  - `pi_local`: when a run fails and its last provider error starts with
+    `429` (pi prints the OpenAI SDK form, such as `429 status code (no
+    body)`), or has no status and says rate limit, the result gets
+    `errorCode: pi_rate_limited` and `errorFamily: transient_upstream`.
+    Paperclip then queues a bounded retry. Only a `402`, or a 429 or an
+    error with no status that names a billing quota (`insufficient_quota`,
+    "exceeded your current quota", payment required, insufficient
+    credits), gets `provider_quota`. A transport error code such as
+    `duplex_channel_lost` stays.
+
+  Limits of the patch:
+  - An agent can fake the agy text. If an agent's whole last output chunk
+    is exactly that text, its own run fails as `provider_quota` and waits
+    for the quota (or moves lanes). It gets no other access. A quote of the
+    text in a longer chunk, or before a tool call, does not match.
+  - agy streams model text in chunks; the patch assumes that the server
+    sends the quota text as one chunk (it does in 1.4.3, `server.py`). A
+    later agy that changes the text or splits it is not matched, and the
+    turn stays a success. The agy CLI (`agy acp`) is not checked.
+  - pi gives no `Retry-After`, so a pi rate limit has no `retryNotBefore`;
+    the bounded retry uses its own delay. A 429 from the gateway's own rate
+    limit (Envoy) is also a rate limit, which is correct.
+  - No 429 from airouter and no agy quota message was captured; the
+    matches follow the pi and agy source, not live output.
 
 ## How the build fails when a patch is stale
 
@@ -101,6 +143,7 @@ those ways and checks that the check fails.
 | --- | --- | --- |
 | `plugins/linear/tests/answer-questions.spec.ts` | Worker side only: the JSON-RPC request that `ctx.issues.answerQuestions` sends (method and params), and the SDK test harness (capability, member, kind, replay). The harness does not model the addressee policy. | `just check`, CI |
 | `scripts/verify-paperclip-patches.mjs` | Bridge: the allowlist allows `GET` labels and denies label create, delete and the routes below labels. Host side, in the patched image: the RPC handler is gated on `issue.interactions.respond` and passes its params on; the host service method, run with stubs for its database and services, runs its checks in order, refuses bad calls before the service, replays a resolved card as `applied: false`, and calls the service with the expected arguments. Agent routes: the patch 0003 helpers and their call sites in the PATCH and rollback routes, run with stubs for the services and the real harness, runner normaliser and error exports. The script checks that the names the helpers take from their scope are declared in `agentRoutes` or imported, that each call site is in its route before the write, and that the `defaultEnvironmentId` check is after the adapter block. A self edit returns 403 for: `defaultEnvironmentId` without the grant, `adapterConfig.dangerouslySkipPermissions`, a protected key that `replaceAdapterConfig` drops, an empty `env`, dropped `args`, `extraArgs`, `adapterType`, and the runner engine; the same for rollback. A credential reference sent alone over a stored `env` with other entries also returns 403. A board user and another agent can make these changes. These self edits pass the patch 0003 checks: a key that is not protected, a credential reference over an `env` of credential references only, the drop of an empty `args` list, and `defaultEnvironmentId` set to its stored value. The model leaves out the release's other agent checks (host-command, homeMode), so a passing case does not prove that the real route returns 200. The write fence holds a copy of the read configuration for an agent and is empty for a board user, both routes pass it to the write, and `rollbackConfigRevision` passes it to the save. | The image build, CI |
+| `scripts/verify-paperclip-patches.mjs` (patch 0004) | The agy classifier on the three forms of the quota text, on the reset times, and on quotes and near misses that must not match; the engine helper fails only a completed turn and only on the classifier's word; the pi classifier on 429, rate limit, billing quota, 402 and other errors. It also checks that the engine keeps the last output chunk and forgets it at a tool call, that the finalize classifies before it reads the terminal, that only `gemini_local` passes the classifier, and that `pi_local`'s result uses its classifier. Nothing runs a whole ACP turn or pi run. | The image build, CI |
 | `patches/upstream/` tests | `0001`, host side against a real database: answer, delivery queued, member and viewer refusal, wrong kind and invalid answers, replay; and the RPC gate. `0003`, the agent routes with mocked services (`agent-permissions-routes.test.ts`): each protected key, `env`, `args` and `extraArgs`, credential references, `replaceAdapterConfig`, adapter, harness and runner engine switch, `defaultEnvironmentId` with and without the grant, rollback, board user and peer agent, the write fence options; and the write fence against a real database (`agent-write-fence.test.ts`): a stale update and a stale rollback return 409. | By hand only (below) |
 
 Nothing in CI tests the worker and the host together, or the addressee
@@ -138,7 +181,10 @@ the SDK pins.
    `server/src/routes/agents.ts`, the `env`, `args` and runner engine
    checks, the change grant for `defaultEnvironmentId` and the write fence),
    delete the `0003` patches and their checks in the verify script. If it
-   has only some of them, keep the rest in `0003`.
+   has only some of them, keep the rest in `0003`. If the `gemini_local`
+   or `pi_local` adapter sets a quota or rate limit error family itself,
+   delete that part of `0004`. When the runner image changes agy, check its
+   `quota_errors.py` text against the `0004` pattern.
 2. Copy the target files out of the new image. The chunk names change with
    each release; find the files by content:
 
@@ -150,13 +196,17 @@ the SDK pins.
    grep -l 'Route not allowed: ' rt/*.mjs                     # bridge allowlist
    grep -l 'function assertNoAgentProcessAdapterMutation(' rt/*.mjs  # agent routes
    grep -l 'rollbackConfigRevision: async (' rt/*.mjs        # agent service
+   grep -l 'function createAcpxEngineExecutor(' rt/*.mjs     # shared ACP engine
+   grep -l 'function withGeminiAcpDefaults(' rt/*.mjs        # gemini_local and pi_local
    ```
 
 3. In a scratch git repo with those files at `server/dist-runtime/`, make
    the edits that `patches/upstream/` shows, in the bundle's style. For
    `0002`, add the labels route after the `GET` issues route. `0001` and
    `0003` both change `server.mjs`, so make `0003` on top of `0001`: the
-   build applies the patches in order. The verify script calls the `0003`
+   build applies the patches in order. `0004` has no source patch: copy
+   its edits from the patch file, on top of `0001` to `0003`, because it
+   also changes `chunk-6AEAELMW.mjs`. The verify script calls the `0003`
    helpers with the bundle's names for the values they use (such as
    `asRecord7` and `access2`); it fails when one of these names is not in
    the new bundle, so use the new names in the patch and the script. Run
