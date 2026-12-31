@@ -25,7 +25,7 @@
     "@paperclipai/plugin-sdk": "2026.1117.0",
     "@paperclipai/shared": "2026.1117.0",
     "@ryanjdillon/paperclip-shared": "workspace:*",
-    "@types/node": "^24.0.0",
+    "@types/node": "^26.0.0",
     "esbuild": "^0.28.2",
     "typescript": "^5.7.3",
     "vitest": "^5.1.0"
